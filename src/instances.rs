@@ -246,11 +246,10 @@ pub async fn join_instance(
     conn.transaction(async |mut conn| {
         let Some(instance) = instances::table
             .select(Instance::as_select())
-            .for_no_key_update()
             .filter(instances::id.eq(id))
             // todo: check other publicity types once friends / invites are implemented
             // would also need to track instance creator
-            .filter(instances::publicity.eq(InstancePublicity::Public.as_ref()))
+            //.filter(instances::publicity.eq(InstancePublicity::Public.as_ref()))
             .first(&mut conn)
             .await
             .optional()?

@@ -110,7 +110,11 @@ pub async fn get_object_from_token(
     let object_type = ObjectType::try_from(object.object_type.as_str())
         .map_err(|_| ApiError::WithCode(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    let enum_str: &'static str = object_type.into();
+    let enum_str: &'static str = match object_type {
+        ObjectType::World => "worlds",
+        ObjectType::Avatar => "avatars",
+    };
+
     let object = state
         .s3_client
         .get_object()
