@@ -2,12 +2,14 @@ use crate::ApiError;
 use lettre::{
     Address, Message, SmtpTransport, Transport,
     message::{Mailbox, MessageBuilder},
-    transport::smtp::authentication::Credentials,
+    transport::smtp::authentication::{Credentials, Mechanism},
 };
 use std::env;
 use tokio::task::spawn_blocking;
+use tracing::debug;
 use uuid::Uuid;
 
+#[derive(Debug)]
 pub enum EmailType {
     EmailVerify([u8; 64], Uuid),
 }
@@ -52,14 +54,21 @@ pub async fn send_email(
     username: String,
     email_type: EmailType,
 ) -> Result<(), ApiError> {
+    debug!(
+        "sending email to {:?} for user {:?} with type {:?}",
+        email, username, email_type
+    );
+
     let email_first_part = MessageBuilder::new()
         .to(Mailbox {
-            name: None, //Some(username.clone()),
+            name: Some(username.clone()),
             email: email.parse()?,
         })
         .from(Mailbox {
-            name: Some("ButterflyVR".to_owned()),
-            email: Address::new("support", "butterflyvr.net")?,
+            name: Some("ButterflyVR Support".to_owned()),
+            email: env::var("MAIL_EMAIL")
+                .expect("MAIL_EMAIL must be set")
+                .parse::<Address>()?,
         });
 
     let email: Message = match email_type {
@@ -81,6 +90,7 @@ pub async fn send_email(
                 ",
                 username,
                 format_args!(
+                    // todo: set this to v1 when api is stable
                     "https://butterflyvr.net/api/v0/user/{}/verify/{}",
                     user_id,
                     hex::encode(token)
@@ -89,12 +99,13 @@ pub async fn send_email(
     };
 
     spawn_blocking(move || {
-        let mailer = SmtpTransport::starttls_relay("smtp.protonmail.ch")
+        let mailer = SmtpTransport::relay("ssl0.ovh.net")
             .unwrap()
             .credentials(Credentials::new(
                 env::var("MAIL_EMAIL").expect("MAIL_EMAIL must be set"),
                 env::var("MAIL_TOKEN").expect("MAIL_TOKEN must be set"),
             ))
+            .authentication(vec![Mechanism::Login])
             .build();
         mailer.send(&email)
     })
