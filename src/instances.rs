@@ -39,6 +39,13 @@ pub struct InstanceCreation {
     publicity: String,
     anyone_can_invite: bool,
     is_gameserver: bool,
+    target_fleet: TargetFleet,
+}
+
+#[derive(Deserialize)]
+pub enum TargetFleet {
+    GameserverFleet,
+    DevFleet,
 }
 
 #[derive(Serialize)]
@@ -57,12 +64,18 @@ pub async fn create_instance(
     let mut instance_token: [u8; 64] = [0; 64];
     SysRng.try_fill_bytes(&mut instance_token)?;
 
+    let target_fleet = match instance_details.target_fleet {
+        TargetFleet::GameserverFleet => "gameserver-fleet".to_string(),
+        TargetFleet::DevFleet => "dev-fleet".to_string(),
+    };
+
     let addr = allocate_gameserver(
         state.clone(),
         id,
         instance_token,
         instance_details.world,
         instance_details.is_gameserver,
+        target_fleet,
     )
     .await?;
 

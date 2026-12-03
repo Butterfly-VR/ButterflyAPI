@@ -17,6 +17,7 @@ pub async fn allocate_gameserver(
     instance_token: [u8; 64],
     world: Uuid,
     _dedicated_gameserver: bool,
+    target_fleet: String,
 ) -> Result<SocketAddr, ApiError> {
     let client = state.kube_client.clone();
 
@@ -31,6 +32,7 @@ pub async fn allocate_gameserver(
         GameServerAllocationSpec {
             selectors: vec![GameServerSelector {
                 game_server_state: Some(GameServerState::Ready),
+                match_labels: BTreeMap::from([("agones.dev/fleet".to_string(), target_fleet)]),
                 ..Default::default()
             }],
             scheduling: Some(SchedulingStrategy::Distributed),
