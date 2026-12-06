@@ -47,7 +47,7 @@ pub struct SearchResult {
     pub avatars: Option<Vec<ShortObject>>,
 }
 
-#[derive(PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum FilterObjectTypes {
     World,
     Avatar,

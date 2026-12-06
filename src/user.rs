@@ -38,7 +38,7 @@ pub async fn get_user(
     // these values should correspond to objects uploaded by the ButterflyDev account
     user.homeworld = Some(user.homeworld.unwrap_or(Uuid::nil()));
     user.avatar = Some(user.avatar.unwrap_or(Uuid::from_u64_pair(0, 1)));
-    return Ok(Json(user));
+    Ok(Json(user))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,7 +67,7 @@ pub async fn get_homeworld(
     // but we want to always return something valid
     // these values should correspond to objects uploaded by the ButterflyDev account
     let homeworld = homeworld.unwrap_or(Uuid::nil());
-    return Ok(Json(Homeworld { uuid: homeworld }));
+    Ok(Json(Homeworld { uuid: homeworld }))
 }
 
 pub async fn get_avatar(
@@ -86,7 +86,7 @@ pub async fn get_avatar(
     // but we want to always return something valid
     // these values should correspond to objects uploaded by the ButterflyDev account
     let avatar = avatar.unwrap_or(Uuid::from_u64_pair(0, 1));
-    return Ok(Json(Avatar { uuid: avatar }));
+    Ok(Json(Avatar { uuid: avatar }))
 }
 
 pub async fn set_homeworld(

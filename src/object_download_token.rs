@@ -67,7 +67,7 @@ pub async fn get_object_info_from_token(
         id: object.id,
         name: object.name,
         verified: object.verified,
-        creator: creator,
+        creator,
         object_type: object.object_type,
         encryption_key: object.encryption_key,
         encryption_iv: object.encryption_iv,
@@ -79,7 +79,7 @@ pub async fn get_object_info_from_token(
         .execute(&mut conn)
         .await?;
 
-    return Ok(Json(object_info));
+    Ok(Json(object_info))
 }
 
 pub async fn get_object_from_token(
@@ -183,7 +183,7 @@ pub async fn change_object_server_variant_file(
         &mut tokio_util::io::StreamReader::new(stream.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no error handling here")
         })),
-        object.object_size as usize / 1024,
+        usize::try_from(object.object_size).unwrap_or(usize::MAX) / 1024,
     )
     .await?;
 

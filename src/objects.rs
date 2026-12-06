@@ -98,13 +98,13 @@ pub async fn create_or_update_object(
         }
     }
 
-    conn.transaction(async |mut conn| {
+    conn.transaction(async |conn| {
         {
             if let Some(object) = objects::table
                 .select(Object::as_select())
                 .filter(objects::id.eq(&object_id))
                 .filter(objects::object_type.eq(object_type.as_ref()))
-                .first(&mut conn)
+                .first(conn)
                 .await
                 .optional()?
             {
@@ -135,7 +135,7 @@ pub async fn create_or_update_object(
                 if let Some(license_number) = licenses::table
                     .select(licenses::id)
                     .filter(licenses::text.eq(&json.license))
-                    .first::<Uuid>(&mut conn)
+                    .first::<Uuid>(conn)
                     .await
                     .optional()?
                 {
@@ -147,7 +147,7 @@ pub async fn create_or_update_object(
                             licenses::id.eq(Uuid::new_v4()),
                         ))
                         .returning(licenses::id)
-                        .get_result(&mut conn)
+                        .get_result(conn)
                         .await?;
                 }
 
@@ -155,13 +155,13 @@ pub async fn create_or_update_object(
                 // would probably be faster to get existing tags and only delete / insert the diff
                 diesel::delete(tags::table)
                     .filter(tags::object.eq(object_id))
-                    .execute(&mut conn)
+                    .execute(conn)
                     .await?;
 
                 for tag in json.tags {
                     insert_into(tags::table)
                         .values((tags::tag.eq(tag), tags::object.eq(object_id)))
-                        .execute(&mut conn)
+                        .execute(conn)
                         .await?;
                 }
 
@@ -170,7 +170,7 @@ pub async fn create_or_update_object(
                 diesel::update(&object)
                     // if users deletes and then uploads to same id, we need to clear delete at
                     .set((new_object, objects::delete_at.eq(null_value)))
-                    .execute(&mut conn)
+                    .execute(conn)
                     .await?;
             } else {
                 // create new object
@@ -180,7 +180,7 @@ pub async fn create_or_update_object(
                     .inner_join(users::table.on(users::id.eq(objects::creator)))
                     .group_by(objects::creator)
                     .filter(users::id.eq(user_id))
-                    .first::<i64>(&mut conn)
+                    .first::<i64>(conn)
                     .await
                     .optional()?
                     .unwrap_or(0)
@@ -201,7 +201,7 @@ pub async fn create_or_update_object(
                 if objects::table
                     .count()
                     .filter(objects::name.eq(&json.name))
-                    .first::<i64>(&mut conn)
+                    .first::<i64>(conn)
                     .await?
                     != 0
                 {
@@ -219,7 +219,7 @@ pub async fn create_or_update_object(
                 let license = if let Some(license_number) = licenses::table
                     .select(licenses::id)
                     .filter(licenses::text.eq(&json.license))
-                    .first::<Uuid>(&mut conn)
+                    .first::<Uuid>(conn)
                     .await
                     .optional()?
                 {
@@ -231,7 +231,7 @@ pub async fn create_or_update_object(
                             licenses::id.eq(uuid::Uuid::new_v4()),
                         ))
                         .returning(licenses::id)
-                        .get_result(&mut conn)
+                        .get_result(conn)
                         .await?
                 };
 
@@ -258,13 +258,13 @@ pub async fn create_or_update_object(
 
                 diesel::insert_into(objects::table)
                     .values(object)
-                    .execute(&mut conn)
+                    .execute(conn)
                     .await?;
 
                 for tag in json.tags {
                     insert_into(tags::table)
                         .values((tags::tag.eq(tag), tags::object.eq(object_id)))
-                        .execute(&mut conn)
+                        .execute(conn)
                         .await?;
                 }
             }
@@ -375,12 +375,11 @@ pub async fn get_object_file(
     }
     {
         let state = state.clone();
-        let object_id = object_id.clone();
-        let _ = spawn(async move {
+        std::mem::drop(spawn(async move {
             let _ =
                 file_cache::cache_object(state.clone(), &state.object_cache, object_id, enum_str)
                     .await;
-        });
+        }));
     }
 
     let object = state
@@ -472,7 +471,8 @@ pub async fn change_object_file(
             &mut tokio_util::io::StreamReader::new(stream.map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "no error handling here")
             })),
-            (MAX_TOTAL_UPLOADED_KB - total_uploaded_kb as usize).min(MAX_OBJECT_SIZE_KB),
+            (MAX_TOTAL_UPLOADED_KB - usize::try_from(total_uploaded_kb).unwrap())
+                .min(MAX_OBJECT_SIZE_KB),
         )
         .await?;
 
@@ -509,7 +509,7 @@ pub async fn change_object_file(
         state
             .s3_client
             .delete_object()
-            .bucket(&enum_str.to_lowercase())
+            .bucket(enum_str.to_lowercase())
             .key(object_id)
             .send()
             .await
@@ -555,9 +555,8 @@ pub async fn get_object_server_variant_file(
     }
     {
         let state = state.clone();
-        let object_id = object_id.clone();
         let enum_str = enum_str.clone();
-        let _ = spawn(async move {
+        std::mem::drop(spawn(async move {
             let _ = file_cache::cache_object(
                 state.clone(),
                 &state.server_variant_cache,
@@ -565,7 +564,7 @@ pub async fn get_object_server_variant_file(
                 &enum_str,
             )
             .await;
-        });
+        }));
     }
 
     let object = state
@@ -607,13 +606,12 @@ pub async fn get_object_image(
     }
     {
         let state = state.clone();
-        let object_id = object_id.clone();
         let enum_str = enum_str.clone();
-        let _ = spawn(async move {
+        std::mem::drop(spawn(async move {
             let _ =
                 file_cache::cache_object(state.clone(), &state.image_cache, object_id, &enum_str)
                     .await;
-        });
+        }));
     }
 
     let object = state
@@ -705,7 +703,8 @@ pub async fn change_object_image(
             &mut tokio_util::io::StreamReader::new(stream.map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "no error handling here")
             })),
-            (MAX_TOTAL_UPLOADED_KB - total_uploaded_kb as usize).min(MAX_OBJECT_SIZE_KB),
+            (MAX_TOTAL_UPLOADED_KB - usize::try_from(total_uploaded_kb).unwrap())
+                .min(MAX_OBJECT_SIZE_KB),
         )
         .await?;
 
@@ -804,7 +803,7 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
 
     let mut parts: Vec<aws_sdk_s3::types::CompletedPart> = vec![];
 
-    for chunk in first_chunk.chunks_exact(CHUNK_SIZE) {
+    for chunk in first_chunk.as_chunks::<CHUNK_SIZE>().0 {
         object_size += CHUNK_SIZE;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let part_number = parts.len() as i32 + 1;
@@ -814,7 +813,7 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
             .key(key)
             .part_number(part_number)
             .upload_id(&upload_id)
-            .body(ByteStream::from(chunk.to_owned()))
+            .body(ByteStream::from(chunk.to_vec()))
             .send()
             .await?;
         let part = aws_sdk_s3::types::CompletedPart::builder()
@@ -827,9 +826,9 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
         parts.push(part);
     }
 
-    let remainder = first_chunk.chunks_exact(CHUNK_SIZE).remainder();
+    let remainder = first_chunk.as_chunks::<CHUNK_SIZE>().1;
     let remainder_len = remainder.len();
-    let mut chunk = remainder.iter().copied().collect::<Vec<_>>();
+    let mut chunk = remainder.to_vec();
     chunk.resize(CHUNK_SIZE, 0);
     let mut total_read_size = remainder_len;
 
@@ -952,22 +951,22 @@ pub async fn delete_object(
                 .await?;
             Ok(())
         } else {
-            return Err(ApiError::WithResponse(
+            Err(ApiError::WithResponse(
                 StatusCode::FORBIDDEN,
                 Json(ErrorInfo {
                     error_code: ErrorCode::InsufficientPermissions,
                     error_message: Some("You are not authorized to delete this object".to_string()),
                 }),
-            ));
+            ))
         }
     } else {
-        return Err(ApiError::WithResponse(
+        Err(ApiError::WithResponse(
             StatusCode::NOT_FOUND,
             Json(ErrorInfo {
                 error_code: ErrorCode::DosentExist,
                 error_message: Some("This object does not exist".to_string()),
             }),
-        ));
+        ))
     }
 }
 

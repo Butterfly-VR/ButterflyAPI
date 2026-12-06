@@ -80,7 +80,7 @@ pub async fn sign_up(
         ));
     }
 
-    conn.transaction(async |mut conn| {
+    conn.transaction(async |conn| {
         {
             let ip = headers
                 .get("x-forwarded-for")
@@ -93,7 +93,7 @@ pub async fn sign_up(
                     ip_infos::accounts_created,
                     ip_infos::account_creation_count_reset,
                 ))
-                .get_result::<(i16, DateTime<Utc>)>(&mut conn)
+                .get_result::<(i16, DateTime<Utc>)>(conn)
                 .await
                 .optional()?
             {
@@ -104,7 +104,7 @@ pub async fn sign_up(
                             ip_infos::account_creation_count_reset
                                 .eq(Utc::now() + ACCOUNT_CREATION_LIMIT_RESET_DURATION),
                         ))
-                        .execute(&mut conn)
+                        .execute(conn)
                         .await?;
                 } else if ip_info.0 >= ACCOUNT_CREATION_LIMIT {
                     return Ok::<Result<(), ApiError>, ApiError>(Err(ApiError::WithCode(
@@ -122,7 +122,7 @@ pub async fn sign_up(
                 };
                 insert_into(ip_infos::table)
                     .values(entry)
-                    .execute(&mut conn)
+                    .execute(conn)
                     .await?;
             }
 
@@ -130,7 +130,7 @@ pub async fn sign_up(
                 .count()
                 .filter(users::username.eq(&json.username))
                 .or_filter(users::email.eq(&json.email))
-                .first::<i64>(&mut conn)
+                .first::<i64>(conn)
                 .await?
                 != 0
             {
@@ -152,7 +152,7 @@ pub async fn sign_up(
                 password_salt,
             )
             .await
-            .map_err(|_| ApiError::WithCode(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|()| ApiError::WithCode(StatusCode::INTERNAL_SERVER_ERROR))?;
 
             let mut token = [0; 64];
             SysRng.try_fill_bytes(&mut token)?;
@@ -170,7 +170,7 @@ pub async fn sign_up(
             diesel::delete(unverified_users::table)
                 .filter(unverified_users::username.eq(&json.username))
                 .or_filter(unverified_users::email.eq(&json.email))
-                .execute(&mut conn)
+                .execute(conn)
                 .await?;
 
             let new_user: UnverifiedUser = UnverifiedUser {
@@ -185,7 +185,7 @@ pub async fn sign_up(
 
             insert_into(unverified_users::table)
                 .values::<UnverifiedUser>(new_user)
-                .execute(&mut conn)
+                .execute(conn)
                 .await?;
             Ok(Ok(()))
         }
@@ -256,11 +256,11 @@ pub async fn verify_email(
 
     let mut conn = state.pool.get().await?;
 
-    conn.transaction(async |mut conn| {
+    conn.transaction(async |conn| {
         if let Some(user) = unverified_users::table
             .select(UnverifiedUser::as_select())
             .filter(unverified_users::id.eq(usr_id))
-            .first(&mut conn)
+            .first(conn)
             .await
             .optional()?
         {
@@ -287,11 +287,11 @@ pub async fn verify_email(
                 };
                 insert_into(users::table)
                     .values(new_user)
-                    .execute(&mut conn)
+                    .execute(conn)
                     .await?;
                 diesel::delete(unverified_users::table)
                     .filter(unverified_users::id.eq(usr_id))
-                    .execute(&mut conn)
+                    .execute(conn)
                     .await?;
                 Ok("Your email has been verified. You may now close this page.")
             } else {
@@ -308,7 +308,7 @@ pub async fn verify_email(
         } else if users::table
             .count()
             .filter(users::id.eq(usr_id))
-            .first::<i64>(&mut conn)
+            .first::<i64>(conn)
             .await?
             != 0
         {

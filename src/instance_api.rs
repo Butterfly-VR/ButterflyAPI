@@ -141,7 +141,7 @@ async fn verify_identifier(
     let mut out = [0u8; 8];
     if hex::decode_to_slice(identifier, &mut out).is_err() {
         return Err(ApiError::WithCode(StatusCode::BAD_REQUEST));
-    };
+    }
     let identifier = out;
 
     let user_id = users::table

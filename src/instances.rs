@@ -214,7 +214,10 @@ pub async fn search_instances(
                 .map(|x| {
                     x.into_iter()
                         .map(|(instance, current_players): (Instance, i64)| {
-                            InstanceInfo::new(instance, current_players as i16)
+                            InstanceInfo::new(
+                                instance,
+                                i16::try_from(current_players).unwrap_or(i16::MAX),
+                            )
                         })
                         .collect::<Vec<InstanceInfo>>()
                         .into()
@@ -238,7 +241,9 @@ pub async fn get_instance(
         .first::<(Instance, i64)>(&mut conn)
         .await
         .map_err(ApiError::from)
-        .map(|(instance, current_players)| InstanceInfo::new(instance, current_players as i16))
+        .map(|(instance, current_players)| {
+            InstanceInfo::new(instance, i16::try_from(current_players).unwrap_or(i16::MAX))
+        })
         .map(Json)
 }
 
@@ -256,14 +261,14 @@ pub async fn join_instance(
 ) -> Result<Json<InstanceJoinInfo>, ApiError> {
     let mut conn = state.pool.get().await?;
 
-    conn.transaction(async |mut conn| {
+    conn.transaction(async |conn| {
         let Some(instance) = instances::table
             .select(Instance::as_select())
             .filter(instances::id.eq(id))
             // todo: check other publicity types once friends / invites are implemented
             // would also need to track instance creator
             //.filter(instances::publicity.eq(InstancePublicity::Public.as_ref()))
-            .first(&mut conn)
+            .first(conn)
             .await
             .optional()?
         else {
@@ -280,12 +285,12 @@ pub async fn join_instance(
                 users::instance.eq(instance.id),
                 users::identifier.eq(identifier),
             ))
-            .execute(&mut conn)
+            .execute(conn)
             .await?;
 
         Ok(Ok(InstanceJoinInfo {
             ip: instance.ip.to_string(),
-            port: instance.port as u16,
+            port: u16::try_from(instance.port).unwrap(),
             identifier: identifier.to_vec(),
         }))
     })

@@ -21,7 +21,7 @@ pub async fn run_delete_objects(
         .await
         .unwrap();
 
-    for (object_type, id) in object_list.into_iter() {
+    for (object_type, id) in object_list {
         let object_type: ObjectType = object_type.as_str().try_into().unwrap();
 
         let bucket: &str = object_type.into();

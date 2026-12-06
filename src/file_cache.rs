@@ -25,12 +25,12 @@ pub struct CacheFileStream {
 impl CacheFileStream {
     pub fn new(file: Arc<std::fs::File>) -> Self {
         let (sender, recv) = channel(1);
-        let thread = Some(std::thread::spawn(|| {
-            Self::thread(file, sender);
+        let thread = Some(std::thread::spawn(move || {
+            Self::thread(&file, &sender);
         }));
         Self { thread, recv }
     }
-    fn thread(file: Arc<std::fs::File>, sender: Sender<Vec<u8>>) {
+    fn thread(file: &std::fs::File, sender: &Sender<Vec<u8>>) {
         let mut buf = vec![0u8; 1024 * 1024];
         let mut offset = 0;
         loop {
@@ -91,7 +91,7 @@ pub async fn cache_object(
             object_id,
             CacheEntry {
                 cached_at: Utc::now(),
-                size_kb: file.stream_position().unwrap() as u32 / 1024,
+                size_kb: u32::try_from(file.stream_position().unwrap()).unwrap() / 1024,
                 file: Arc::new(file),
             },
         )

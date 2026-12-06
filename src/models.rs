@@ -4,22 +4,23 @@ use serde::{Deserialize, Serialize};
 use strum_macros::{AsRefStr, EnumString, IntoStaticStr};
 use uuid::Uuid;
 
+#[allow(clippy::wildcard_imports)]
 use crate::schema::*;
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum ObjectType {
     World,
     Avatar,
 }
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum PermissionsLevel {
     Default,
     Moderator,
     Admin,
 }
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum InstancePublicity {
     InviteOnly,
     Friends,
@@ -27,7 +28,7 @@ pub enum InstancePublicity {
     Public,
 }
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum ObjectPublicity {
     Private,
     Friends,

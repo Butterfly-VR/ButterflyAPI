@@ -53,9 +53,9 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: u32 = 10;
 
 // combined should be < deployment cache volume size
-const OBJECT_CACHE_SIZE_KB: u64 = 1024 * 1024 * 8;
-const IMAGE_CACHE_SIZE_KB: u64 = 1024 * 1024;
-const SERVER_VARIANT_CACHE_SIZE_KB: u64 = 1024 * 256;
+const OBJECT_CACHE_SIZE_KB: u32 = 1024 * 1024 * 8;
+const IMAGE_CACHE_SIZE_KB: u32 = 1024 * 1024;
+const SERVER_VARIANT_CACHE_SIZE_KB: u32 = 1024 * 256;
 
 // argon2 needs to allocate a lot of memory for hashing,
 // since allocating at runtime is slow
@@ -181,24 +181,22 @@ async fn main() {
         }),
         user_rate_limits: RwLock::new(HashMap::with_capacity(1024)),
         object_cache: moka::future::Cache::builder()
-            .max_capacity(OBJECT_CACHE_SIZE_KB)
+            .max_capacity(u64::from(OBJECT_CACHE_SIZE_KB))
             .initial_capacity(1000)
             // max of 1000 entries
-            .weigher(|_, v: &CacheEntry| v.size_kb.min((OBJECT_CACHE_SIZE_KB / 1000) as u32))
+            .weigher(|_, v: &CacheEntry| v.size_kb.min(OBJECT_CACHE_SIZE_KB / 1000))
             .build(),
         image_cache: moka::future::Cache::builder()
-            .max_capacity(IMAGE_CACHE_SIZE_KB)
+            .max_capacity(u64::from(IMAGE_CACHE_SIZE_KB))
             .initial_capacity(1000)
             // max of 1000 entries
-            .weigher(|_, v: &CacheEntry| v.size_kb.min((IMAGE_CACHE_SIZE_KB / 1000) as u32))
+            .weigher(|_, v: &CacheEntry| v.size_kb.min(IMAGE_CACHE_SIZE_KB / 1000))
             .build(),
         server_variant_cache: moka::future::Cache::builder()
-            .max_capacity(SERVER_VARIANT_CACHE_SIZE_KB)
+            .max_capacity(u64::from(SERVER_VARIANT_CACHE_SIZE_KB))
             .initial_capacity(1000)
             // max of 1000 entries
-            .weigher(|_, v: &CacheEntry| {
-                v.size_kb.min((SERVER_VARIANT_CACHE_SIZE_KB / 1000) as u32)
-            })
+            .weigher(|_, v: &CacheEntry| v.size_kb.min(SERVER_VARIANT_CACHE_SIZE_KB / 1000))
             .build(),
         last_health_check: RwLock::new(Instant::now()),
     });
