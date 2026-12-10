@@ -15,7 +15,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{ApiError, AppState, CacheEntry};
+use crate::{ApiError, CacheEntry};
 
 pub struct CacheFileStream {
     thread: Option<JoinHandle<()>>,
@@ -64,13 +64,12 @@ impl Drop for CacheFileStream {
 }
 
 pub async fn cache_object(
-    state: Arc<AppState>,
+    s3_client: &aws_sdk_s3::Client,
     cache: &Cache<Uuid, CacheEntry>,
     object_id: Uuid,
     enum_str: &str,
 ) -> Result<(), ApiError> {
-    let mut object = state
-        .s3_client
+    let mut object = s3_client
         .get_object()
         .bucket(enum_str.to_owned())
         .key(object_id.to_string())

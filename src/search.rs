@@ -234,7 +234,7 @@ pub async fn search_users(
             _ => {}
         }
     }
-    query.load(conn).await.unwrap_or_default()
+    query.load::<PublicUserInfo>(conn).await.unwrap_or_default()
 }
 
 pub fn search_router(app_state: Arc<AppState>) -> Router {

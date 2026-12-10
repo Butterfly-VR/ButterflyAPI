@@ -29,8 +29,8 @@ pub async fn get_user(
 
     let mut user = users::table
         .select(User::as_select())
-        .filter(users::id.eq(user))
-        .first(&mut conn)
+        .find(user)
+        .first::<User>(&mut conn)
         .await?;
 
     // homeworld and avatar need to be nullable to avoid circular dependacies
@@ -59,7 +59,7 @@ pub async fn get_homeworld(
 
     let homeworld = users::table
         .select(users::homeworld)
-        .filter(users::id.eq(user))
+        .find(user)
         .first::<Option<Uuid>>(&mut conn)
         .await?;
 
@@ -78,7 +78,7 @@ pub async fn get_avatar(
 
     let avatar = users::table
         .select(users::avatar)
-        .filter(users::id.eq(user))
+        .find(user)
         .first::<Option<Uuid>>(&mut conn)
         .await?;
 

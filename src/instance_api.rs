@@ -1,11 +1,8 @@
 use crate::ApiError;
 use crate::AppState;
 use crate::auth;
-use crate::models::{Object, PublicUserInfo};
+use crate::models::PublicUserInfo;
 use crate::schema::instances;
-use crate::schema::licenses;
-use crate::schema::objects;
-use crate::schema::tags;
 use crate::schema::users;
 use axum::Extension;
 use axum::extract::Path;
@@ -47,18 +44,11 @@ pub async fn close_instance(
 ) -> Result<(), ApiError> {
     let mut conn = state.pool.get().await?;
 
-    if diesel::delete(instances::table)
+    diesel::delete(instances::table)
         .filter(instances::id.eq(id))
         .execute(&mut conn)
-        .await?
-        != 0
-    {
-        Ok(())
-    } else {
-        // since this endpoint requires a valid token, this could only trigger
-        // if the instance was deleted while this was running
-        Err(ApiError::WithCode(StatusCode::NOT_FOUND))
-    }
+        .await?;
+    Ok(())
 }
 
 pub async fn get_user(
@@ -67,14 +57,13 @@ pub async fn get_user(
 ) -> Result<Json<PublicUserInfo>, ApiError> {
     let mut conn = state.pool.get().await?;
 
-    let user = users::table
+    let Some(user) = users::table
         .select(PublicUserInfo::as_select())
-        .filter(users::id.eq(user_id))
-        .first(&mut conn)
+        .find(user_id)
+        .first::<PublicUserInfo>(&mut conn)
         .await
-        .optional()?;
-
-    let Some(user) = user else {
+        .optional()?
+    else {
         return Err(ApiError::WithCode(StatusCode::NOT_FOUND));
     };
 
@@ -87,44 +76,9 @@ pub async fn get_object(
 ) -> Result<Json<crate::objects::ObjectInfo>, ApiError> {
     let mut conn = state.pool.get().await?;
 
-    let object: Option<(Object, String)> = objects::table
-        .inner_join(licenses::table)
-        .select((Object::as_select(), licenses::text))
-        .filter(objects::id.eq(object_id))
-        .first(&mut conn)
+    crate::objects::get_object_info_from_id(&mut conn, object_id)
         .await
-        .optional()?;
-
-    let Some((object, license)) = object else {
-        return Err(ApiError::WithCode(StatusCode::NOT_FOUND));
-    };
-
-    let tags = tags::table
-        .select(tags::tag)
-        .filter(tags::object.eq(object.id))
-        .load(&mut conn)
-        .await?;
-    Ok(Json(crate::objects::ObjectInfo {
-        id: object.id,
-        name: object.name,
-        description: object.description,
-        flags: object
-            .flags
-            .iter()
-            .map(|x| x.unwrap_or(false))
-            .collect::<Vec<bool>>(),
-        updated_at: object.updated_at.timestamp().unsigned_abs(), // should never be before the epoch
-        created_at: object.created_at.timestamp().unsigned_abs(),
-        object_size: object.object_size,
-        image_size: object.image_size,
-        creator: object.creator,
-        object_type: object.object_type,
-        publicity: object.publicity,
-        license,
-        encryption_iv: object.encryption_iv,
-        encryption_key: object.encryption_key,
-        tags,
-    }))
+        .map(Json)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,7 +101,7 @@ async fn verify_identifier(
     let user_id = users::table
         .select(users::id)
         .filter(users::identifier.eq(&identifier))
-        .first(&mut conn)
+        .first::<Uuid>(&mut conn)
         .await?;
     Ok(Json(VerifyIdentifierResponse { user_id }))
 }

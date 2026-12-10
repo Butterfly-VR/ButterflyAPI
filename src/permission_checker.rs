@@ -28,7 +28,7 @@ pub async fn check_permissions(
     if required_levels.contains(
         &users::table
             .select(users::permissions_level)
-            .filter(users::id.eq(user))
+            .find(user)
             .first::<String>(&mut conn)
             .await?
             .as_str()

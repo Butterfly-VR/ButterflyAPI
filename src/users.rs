@@ -216,8 +216,8 @@ pub async fn get_user(
 
     if let Ok(Some(mut user)) = users::table
         .select(User::as_select())
-        .filter(users::id.eq(target_user))
-        .first(&mut conn)
+        .find(target_user)
+        .first::<User>(&mut conn)
         .await
         .optional()
     {
@@ -259,8 +259,8 @@ pub async fn verify_email(
     conn.transaction(async |conn| {
         if let Some(user) = unverified_users::table
             .select(UnverifiedUser::as_select())
-            .filter(unverified_users::id.eq(usr_id))
-            .first(conn)
+            .find(usr_id)
+            .first::<UnverifiedUser>(conn)
             .await
             .optional()?
         {
@@ -305,13 +305,7 @@ pub async fn verify_email(
                     }),
                 ))
             }
-        } else if users::table
-            .count()
-            .filter(users::id.eq(usr_id))
-            .first::<i64>(conn)
-            .await?
-            != 0
-        {
+        } else if users::table.count().find(usr_id).first::<i64>(conn).await? != 0 {
             Err(ApiError::WithResponse(
                 StatusCode::BAD_REQUEST,
                 Json(ErrorInfo {
