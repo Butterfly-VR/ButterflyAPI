@@ -15,7 +15,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{ApiError, AppState, CacheEntry};
+use crate::{ApiError, CacheEntry};
 
 pub struct CacheFileStream {
     thread: Option<JoinHandle<()>>,
@@ -25,12 +25,12 @@ pub struct CacheFileStream {
 impl CacheFileStream {
     pub fn new(file: Arc<std::fs::File>) -> Self {
         let (sender, recv) = channel(1);
-        let thread = Some(std::thread::spawn(|| {
-            Self::thread(file, sender);
+        let thread = Some(std::thread::spawn(move || {
+            Self::thread(&file, &sender);
         }));
         Self { thread, recv }
     }
-    fn thread(file: Arc<std::fs::File>, sender: Sender<Vec<u8>>) {
+    fn thread(file: &std::fs::File, sender: &Sender<Vec<u8>>) {
         let mut buf = vec![0u8; 1024 * 1024];
         let mut offset = 0;
         loop {
@@ -64,13 +64,12 @@ impl Drop for CacheFileStream {
 }
 
 pub async fn cache_object(
-    state: Arc<AppState>,
+    s3_client: &aws_sdk_s3::Client,
     cache: &Cache<Uuid, CacheEntry>,
     object_id: Uuid,
     enum_str: &str,
 ) -> Result<(), ApiError> {
-    let mut object = state
-        .s3_client
+    let mut object = s3_client
         .get_object()
         .bucket(enum_str.to_owned())
         .key(object_id.to_string())
@@ -91,7 +90,7 @@ pub async fn cache_object(
             object_id,
             CacheEntry {
                 cached_at: Utc::now(),
-                size_kb: file.stream_position().unwrap() as u32 / 1024,
+                size_kb: u32::try_from(file.stream_position().unwrap()).unwrap() / 1024,
                 file: Arc::new(file),
             },
         )

@@ -101,129 +101,142 @@ pub async fn sign_in(
     let mut conn = state.pool.get().await?;
     let state = state.clone();
 
-    conn.transaction(async |mut conn| {
-        let ip = headers
-            .get("x-forwarded-for")
-            .ok_or(ApiError::WithCode(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let ip = IpNet::new(IpAddr::from_str(ip.to_str()?)?, 32)?;
+    conn.transaction(async |conn| {
+    let ip = headers
+        .get("x-forwarded-for")
+        .ok_or(ApiError::WithCode(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let ip = IpNet::new(IpAddr::from_str(ip.to_str()?)?, 32)?;
 
-        if let Some(ip_info) = ip_infos::table.select((ip_infos::login_attempts, ip_infos::login_attempts_reset)).filter(ip_infos::ip.eq(ip))
-            .first::<(i16, DateTime<Utc>)>(&mut conn)
-            .await
-            .optional()?
-        {
-            if ip_info.1 < Utc::now() {
-                update(ip_infos::table.filter(ip_infos::ip.eq(ip)))
-                    .set((
-                        ip_infos::login_attempts.eq(0),
-                        ip_infos::login_attempts_reset
-                            .eq(Utc::now() + LOGIN_ATTEMPT_LIMIT_RESET_DURATION),
-                    ))
-                    .execute(&mut conn)
-                    .await?;
-            } else if ip_info.0 >= LOGIN_ATTEMPT_LIMIT {
-                return Err(ApiError::WithCode(StatusCode::TOO_MANY_REQUESTS));
-            }
-        } else {
-            let entry = IpInfo {
-                ip,
-                accounts_created: 0,
-                account_creation_count_reset: Utc::now(),
-                login_attempts: 0,
-                login_attempts_reset: Utc::now() + LOGIN_ATTEMPT_LIMIT_RESET_DURATION,
-            };
-            insert_into(ip_infos::table)
-                .values(entry)
-                .execute(&mut conn)
+    if let Some(ip_info) = ip_infos::table
+        .select((ip_infos::login_attempts, ip_infos::login_attempts_reset))
+        .find(ip)
+        .first::<(i16, DateTime<Utc>)>(conn)
+        .await
+        .optional()?
+    {
+        if ip_info.1 < Utc::now() {
+            update(ip_infos::table.filter(ip_infos::ip.eq(ip)))
+                .set((
+                    ip_infos::login_attempts.eq(0),
+                    ip_infos::login_attempts_reset
+                        .eq(Utc::now() + LOGIN_ATTEMPT_LIMIT_RESET_DURATION),
+                ))
+                .execute(conn)
                 .await?;
+        } else if ip_info.0 >= LOGIN_ATTEMPT_LIMIT {
+            return Err(ApiError::WithCode(StatusCode::TOO_MANY_REQUESTS));
         }
-
-        let moderations = moderations::table.inner_join(users.on(moderations::target.eq(id)))
-            .select(Moderation::as_select())
-            .filter(email.eq(&json.email)).filter(
-                moderations::expires.gt(Utc::now()).or(moderations::expires.is_null()))
-            .load(&mut conn)
+    } else {
+        let entry = IpInfo {
+            ip,
+            accounts_created: 0,
+            account_creation_count_reset: Utc::now(),
+            login_attempts: 0,
+            login_attempts_reset: Utc::now() + LOGIN_ATTEMPT_LIMIT_RESET_DURATION,
+        };
+        insert_into(ip_infos::table)
+            .values(entry)
+            .execute(conn)
             .await?;
+    }
 
-        // start of 'critical' section (see top of function)
-        if let Ok(u) = users
-            .select(User::as_select())
-            .filter(email.eq(&json.email))
-            .first(&mut conn)
-            .await
-        {
-            let password_hash = hash_password(
-                state.clone(),
-                json.password_hash.try_into().unwrap_or([0; 64]),
-                u.salt.try_into().unwrap_or([0; 64]),
-            )
-            .await;
+    let moderations = moderations::table
+        .inner_join(users.on(moderations::target.eq(id)))
+        .select(Moderation::as_select())
+        .filter(email.eq(&json.email))
+        .filter(
+            moderations::expires
+                .gt(Utc::now())
+                .or(moderations::expires.is_null()),
+        )
+        .load::<Moderation>(conn)
+        .await?;
 
-            if password_hash.unwrap_or_default() == u.password {
-                // end of 'critical' section (see top of function)
-                // if this code block isnt reached, critical section lasts until the end of the function
+    // start of 'critical' section (see top of function)
+    if let Ok(u) = users
+        .select(User::as_select())
+        .filter(email.eq(&json.email))
+        .first::<User>(conn)
+        .await
+    {
+        let password_hash = hash_password(
+            state.clone(),
+            json.password_hash.try_into().unwrap_or([0; 64]),
+            u.salt.try_into().unwrap_or([0; 64]),
+        )
+        .await;
 
-                if let Some(x) = moderations.into_iter().find(|x| x.type_ == moderation::UserModerationType::Ban.as_ref()) {
-                    let expire_string = match x.expires {
-                        Some(expires) => format!("(expires: {})", expires.date_naive().to_string()),
-                        None => "".to_string(),
-                    };
+        if password_hash.unwrap_or_default() == u.password {
+            // end of 'critical' section (see top of function)
+            // if this code block isnt reached, critical section lasts until the end of the function
 
-                    return Err(ApiError::WithResponse(StatusCode::FORBIDDEN, Json(ErrorInfo {
+            if let Some(x) = moderations
+                .into_iter()
+                .find(|x| x.type_ == moderation::UserModerationType::Ban.as_ref())
+            {
+                let x: Moderation = x;
+                let expire_string = x
+                    .expires
+                    .map_or_default(|expires| format!(" (expires: {})", expires.date_naive()));
+
+                return Err(ApiError::WithResponse(
+                    StatusCode::FORBIDDEN,
+                    Json(ErrorInfo {
                         error_code: ErrorCode::Banned,
-                        error_message: Some(
-                            format!(
-                                "You have been banned for the following reason {}: {}",
-                                expire_string,
-                                x.details.unwrap_or_default())),
-                    })));
-                }
-
-                let mut t = vec![0; 64];
-
-                SysRng.try_fill_bytes(&mut t)?;
-
-                let token_value: Token = Token {
-                    user: u.id,
-                    token: t,
-                    renewable: json.allow_renew,
-                    expires: Utc::now() + NEW_TOKEN_EXPIRY,
-                };
-
-                insert_into(tokens)
-                    .values(&token_value)
-                    .execute(&mut conn)
-                    .await?;
-
-                return Ok(Ok(Json(token_value.into())));
+                        error_message: Some(format!(
+                            "You have been banned for the following reason{}: {}",
+                            expire_string,
+                            x.details.unwrap_or_default()
+                        )),
+                    }),
+                ));
             }
-            let elapsed = Instant::now().duration_since(t1);
-            trace!(
-                "used {:?} out of {:?} hashing",
-                elapsed, TIMING_ATTACK_PROTECTION
-            );
-            if elapsed > TIMING_ATTACK_PROTECTION {
-                warn!(
-                    "took too long to hash password (debug build? overloaded?), timing information may be exposed. took {:?}",
-                    elapsed
-                );
-            }
+
+            let mut t = vec![0; 64];
+
+            SysRng.try_fill_bytes(&mut t)?;
+
+            let token_value: Token = Token {
+                user: u.id,
+                token: t,
+                renewable: json.allow_renew,
+                expires: Utc::now() + NEW_TOKEN_EXPIRY,
+            };
+
+            insert_into(tokens)
+                .values(&token_value)
+                .execute(conn)
+                .await?;
+
+            return Ok(Ok(Json(token_value.into())));
         }
-
-        update(ip_infos::table.filter(ip_infos::ip.eq(ip)))
-            .set(ip_infos::login_attempts.eq(ip_infos::login_attempts + 1))
-            .execute(&mut conn)
-            .await?;
-
         let elapsed = Instant::now().duration_since(t1);
-        sleep(TIMING_ATTACK_PROTECTION.saturating_sub(elapsed)).await;
-        Ok(Err(ApiError::WithResponse(
-            StatusCode::BAD_REQUEST,
-            Json(ErrorInfo {
-                error_code: ErrorCode::DosentExist,
-                error_message: Some(String::from("Invalid email or password.")),
-            }),
-        )))
+        trace!(
+            "used {:?} out of {:?} hashing",
+            elapsed, TIMING_ATTACK_PROTECTION
+        );
+        if elapsed > TIMING_ATTACK_PROTECTION {
+            warn!(
+                "took too long to hash password (debug build? overloaded?), timing information may be exposed. took {:?}",
+                elapsed
+            );
+        }
+    }
+
+    update(ip_infos::table.filter(ip_infos::ip.eq(ip)))
+        .set(ip_infos::login_attempts.eq(ip_infos::login_attempts + 1))
+        .execute(conn)
+        .await?;
+
+    let elapsed = Instant::now().duration_since(t1);
+    sleep(TIMING_ATTACK_PROTECTION.saturating_sub(elapsed)).await;
+    Ok(Err(ApiError::WithResponse(
+        StatusCode::BAD_REQUEST,
+        Json(ErrorInfo {
+            error_code: ErrorCode::DosentExist,
+            error_message: Some(String::from("Invalid email or password.")),
+        }),
+    )))
     })
     .await?
 }
@@ -239,52 +252,45 @@ pub async fn renew(
         .select(Moderation::as_select())
         .filter(id.eq(user_id))
         .filter(moderations::expires.lt(Utc::now()))
-        .load(&mut conn)
+        .load::<Moderation>(&mut conn)
         .await?;
 
-    if let Some(x) = moderations
-        .into_iter()
-        .find(|x| x.type_ == moderation::UserModerationType::Ban.as_ref())
-    {
-        let expire_string = match x.expires {
-            Some(expires) => format!(" (expires: {:#?})", expires),
-            None => "".to_string(),
+    conn.transaction(async |conn| {
+        if moderations
+            .into_iter()
+            .any(|x| x.type_ == moderation::UserModerationType::Ban.as_ref())
+        {
+            delete(tokens)
+                .filter(crate::schema::tokens::user.eq(user_id))
+                .execute(conn)
+                .await?;
+
+            return Err(ApiError::WithResponse(
+                StatusCode::FORBIDDEN,
+                Json(ErrorInfo {
+                    error_code: ErrorCode::Banned,
+                    error_message: None,
+                }),
+            ));
+        }
+
+        let mut t = vec![0; 64];
+        SysRng.try_fill_bytes(&mut t)?;
+
+        let token_value: Token = Token {
+            user: user_id,
+            token: t,
+            renewable: true,
+            expires: Utc::now() + NEW_TOKEN_EXPIRY,
         };
 
-        delete(tokens)
-            .filter(crate::schema::tokens::user.eq(user_id))
-            .execute(&mut conn)
+        insert_into(tokens)
+            .values(&token_value)
+            .execute(conn)
             .await?;
-
-        return Err(ApiError::WithResponse(
-            StatusCode::FORBIDDEN,
-            Json(ErrorInfo {
-                error_code: ErrorCode::Banned,
-                error_message: Some(format!(
-                    "You have been banned for the following reason{}: {}",
-                    expire_string,
-                    x.details.unwrap_or_default()
-                )),
-            }),
-        ));
-    }
-
-    let mut t = vec![0; 64];
-    SysRng.try_fill_bytes(&mut t)?;
-
-    let token_value: Token = Token {
-        user: user_id,
-        token: t,
-        renewable: true,
-        expires: Utc::now() + NEW_TOKEN_EXPIRY,
-    };
-
-    insert_into(tokens)
-        .values(&token_value)
-        .execute(&mut conn)
-        .await?;
-
-    Ok(Json(token_value.into()))
+        Ok(Json(SignInResponse::from(token_value)))
+    })
+    .await
 }
 
 pub async fn verify() -> StatusCode {
@@ -299,8 +305,8 @@ pub async fn get_user(
 
     users
         .select(PublicUserInfo::as_select())
-        .filter(id.eq(user_id.0))
-        .first(&mut conn)
+        .find(user_id.0)
+        .first::<PublicUserInfo>(&mut conn)
         .await
         .map(Json)
         .map_err(|_| {

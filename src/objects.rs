@@ -1,12 +1,14 @@
 use crate::ApiError;
 use crate::AppState;
+use crate::CacheEntry;
 use crate::ErrorCode;
 use crate::ErrorInfo;
 use crate::auth::check_auth;
 use crate::file_cache;
 use crate::models;
+use crate::models::Bucket;
+use crate::models::Object;
 use crate::models::ObjectPublicity;
-use crate::models::{Object, ObjectType};
 use crate::schema::licenses;
 use crate::schema::objects;
 use crate::schema::tags;
@@ -20,6 +22,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::{Json, Router, routing::get};
+use bb8::PooledConnection;
 use chrono::DateTime;
 use chrono::Utc;
 use diesel::dsl::sql;
@@ -28,8 +31,11 @@ use diesel::prelude::*;
 use diesel::sql_types::BigInt;
 use diesel::update;
 use diesel_async::AsyncConnection;
+use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use futures_util::TryStreamExt;
+use moka::future::Cache;
 use serde::Deserialize;
 use serde::Serialize;
 use std::sync::Arc;
@@ -44,8 +50,8 @@ const OBJECT_DOWNLOAD_ROUTE: &str = constcat::concat!(OBJECT_INFO_ROUTE, "/epck"
 const OBJECT_SERVER_VARIANT_DOWNLOAD_ROUTE: &str = constcat::concat!(OBJECT_INFO_ROUTE, "/server");
 const OBJECT_IMAGE_ROUTE: &str = constcat::concat!(OBJECT_INFO_ROUTE, "/image");
 const OBJECT_DELETE_ROUTE: &str = constcat::concat!(OBJECT_INFO_ROUTE, "/delete");
-const MAX_TOTAL_UPLOADED_KB: usize = 1024 * 1024;
-const MAX_OBJECT_SIZE_KB: usize = 1024 * 1024;
+const MAX_TOTAL_UPLOADED_KB: i64 = 1024 * 1024;
+const MAX_OBJECT_SIZE_KB: i64 = 1024 * 1024;
 const MAX_OBJECTS_PER_USER: i64 = 100;
 
 #[derive(Deserialize)]
@@ -61,7 +67,7 @@ pub struct ObjectUpload {
 }
 
 pub async fn create_or_update_object(
-    state: State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     Path((object_type, object_id)): Path<(models::ObjectType, Uuid)>,
     Extension(user_id): Extension<Uuid>,
     Json(json): Json<ObjectUpload>,
@@ -98,181 +104,179 @@ pub async fn create_or_update_object(
         }
     }
 
-    conn.transaction(async |mut conn| {
-        {
-            if let Some(object) = objects::table
-                .select(Object::as_select())
-                .filter(objects::id.eq(&object_id))
-                .filter(objects::object_type.eq(object_type.as_ref()))
-                .first(&mut conn)
-                .await
-                .optional()?
-            {
-                // update existing object
-                if object.creator != user_id {
-                    return Err(ApiError::WithResponse(
-                        StatusCode::FORBIDDEN,
-                        Json(ErrorInfo {
-                            error_code: ErrorCode::InsufficientPermissions,
-                            error_message: Some(
-                                "You do not have permission to edit this object.".to_owned(),
-                            ),
-                        }),
-                    ));
-                }
-
-                let mut new_object: Object = object.clone();
-
-                new_object.name = json.name;
-                new_object.description = json.description;
-                new_object.publicity = json.publicity;
-                new_object.flags = json.flags.into_iter().map(Some).collect();
-                new_object.encryption_key = json.encryption_key;
-                new_object.encryption_iv = json.encryption_iv;
-
-                new_object.updated_at = Utc::now();
-
-                if let Some(license_number) = licenses::table
-                    .select(licenses::id)
-                    .filter(licenses::text.eq(&json.license))
-                    .first::<Uuid>(&mut conn)
-                    .await
-                    .optional()?
-                {
-                    new_object.license = license_number;
-                } else {
-                    new_object.license = insert_into(licenses::table)
-                        .values((
-                            licenses::text.eq(&json.license),
-                            licenses::id.eq(Uuid::new_v4()),
-                        ))
-                        .returning(licenses::id)
-                        .get_result(&mut conn)
-                        .await?;
-                }
-
-                // delete all previous tags before readding
-                // would probably be faster to get existing tags and only delete / insert the diff
-                diesel::delete(tags::table)
-                    .filter(tags::object.eq(object_id))
-                    .execute(&mut conn)
-                    .await?;
-
-                for tag in json.tags {
-                    insert_into(tags::table)
-                        .values((tags::tag.eq(tag), tags::object.eq(object_id)))
-                        .execute(&mut conn)
-                        .await?;
-                }
-
-                let null_value: Option<DateTime<Utc>> = None;
-
-                diesel::update(&object)
-                    // if users deletes and then uploads to same id, we need to clear delete at
-                    .set((new_object, objects::delete_at.eq(null_value)))
-                    .execute(&mut conn)
-                    .await?;
-            } else {
-                // create new object
-
-                if objects::table
-                    .select(diesel::dsl::count(objects::id))
-                    .inner_join(users::table.on(users::id.eq(objects::creator)))
-                    .group_by(objects::creator)
-                    .filter(users::id.eq(user_id))
-                    .first::<i64>(&mut conn)
-                    .await
-                    .optional()?
-                    .unwrap_or(0)
-                    > MAX_OBJECTS_PER_USER
-                {
-                    return Err(ApiError::WithResponse(
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorInfo {
-                            error_code: ErrorCode::InsufficientSpace,
-                            error_message: Some(
-                                "You have reached the maximum number of objects per user"
-                                    .to_owned(),
-                            ),
-                        }),
-                    ));
-                }
-
-                if objects::table
-                    .count()
-                    .filter(objects::name.eq(&json.name))
-                    .first::<i64>(&mut conn)
-                    .await?
-                    != 0
-                {
-                    return Err(ApiError::WithResponse(
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorInfo {
-                            error_code: ErrorCode::AlreadyExists,
-                            error_message: Some(
-                                "An object with that name already exists".to_owned(),
-                            ),
-                        }),
-                    ));
-                }
-
-                let license = if let Some(license_number) = licenses::table
-                    .select(licenses::id)
-                    .filter(licenses::text.eq(&json.license))
-                    .first::<Uuid>(&mut conn)
-                    .await
-                    .optional()?
-                {
-                    license_number
-                } else {
-                    insert_into(licenses::table)
-                        .values((
-                            licenses::text.eq(&json.license),
-                            licenses::id.eq(uuid::Uuid::new_v4()),
-                        ))
-                        .returning(licenses::id)
-                        .get_result(&mut conn)
-                        .await?
-                };
-
-                let object: Object = Object {
-                    id: object_id,
-                    name: json.name,
-                    description: json.description,
-                    flags: json.flags.into_iter().map(Some).collect(),
-                    updated_at: Utc::now(),
-                    created_at: Utc::now(),
-                    verified: false,
-                    object_size: 0,
-                    image_size: 0,
-                    creator: user_id,
-                    object_type: object_type.as_ref().to_string(),
-                    likes: 0,
-                    dislikes: 0,
-                    publicity: json.publicity,
-                    encryption_key: json.encryption_key,
-                    encryption_iv: json.encryption_iv,
-                    license,
-                    delete_at: None,
-                };
-
-                diesel::insert_into(objects::table)
-                    .values(object)
-                    .execute(&mut conn)
-                    .await?;
-
-                for tag in json.tags {
-                    insert_into(tags::table)
-                        .values((tags::tag.eq(tag), tags::object.eq(object_id)))
-                        .execute(&mut conn)
-                        .await?;
-                }
+    conn.transaction(async |conn| {
+    {
+        if let Some(object) = get_object_from_id(conn, object_id).await? {
+            if object.object_type != object_type.as_ref() {
+                return Err(ApiError::WithResponse(
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorInfo {
+                        error_code: ErrorCode::AlreadyExists,
+                        error_message: Some(format!(
+                            "Incorrect object type for object with id {object_id:?}. Expected {object_type:?}, got {:?}.",
+                            object.object_type
+                        )),
+                    }),
+                ));
             }
-
-            Ok(())
+            modify_object(conn, object, object_id, user_id, json).await?;
+        } else {
+            create_object(conn, object_type, object_id, user_id, json).await?;
         }
+
+        Ok(())
+    }
     })
     .await
+}
+
+async fn create_object(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object_type: models::ObjectType,
+    object_id: Uuid,
+    user_id: Uuid,
+    json: ObjectUpload,
+) -> Result<(), ApiError> {
+    if get_user_object_count(conn, user_id).await? > MAX_OBJECTS_PER_USER {
+        return Err(ApiError::WithResponse(
+            StatusCode::BAD_REQUEST,
+            Json(ErrorInfo {
+                error_code: ErrorCode::InsufficientSpace,
+                error_message: Some(
+                    "You have reached the maximum number of objects per user".to_owned(),
+                ),
+            }),
+        ));
+    }
+
+    if objects::table
+        .count()
+        .filter(objects::name.eq(&json.name))
+        .first::<i64>(conn)
+        .await?
+        != 0
+    {
+        return Err(ApiError::WithResponse(
+            StatusCode::BAD_REQUEST,
+            Json(ErrorInfo {
+                error_code: ErrorCode::AlreadyExists,
+                error_message: Some("An object with that name already exists".to_owned()),
+            }),
+        ));
+    }
+
+    let license = if let Some(license_number) = get_license_from_text(conn, &json.license).await? {
+        license_number
+    } else {
+        insert_into(licenses::table)
+            .values((
+                licenses::text.eq(&json.license),
+                licenses::id.eq(uuid::Uuid::new_v4()),
+            ))
+            .returning(licenses::id)
+            .get_result::<Uuid>(conn)
+            .await?
+    };
+
+    let object = Object::new(
+        object_id,
+        json.name.clone(),
+        json.description.clone(),
+        json.flags.iter().map(|f| Some(*f)).collect::<Vec<_>>(),
+        user_id,
+        object_type.as_ref().to_string(),
+        json.publicity.clone(),
+        json.encryption_key.clone(),
+        json.encryption_iv.clone(),
+        license,
+    );
+
+    diesel::insert_into(objects::table)
+        .values(object)
+        .execute(conn)
+        .await?;
+
+    insert_into(tags::table)
+        .values(
+            &json
+                .tags
+                .iter()
+                .map(|tag| (tags::tag.eq(tag), tags::object.eq(object_id)))
+                .collect::<Vec<_>>(),
+        )
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn modify_object(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object: Object,
+    object_id: Uuid,
+    user_id: Uuid,
+    json: ObjectUpload,
+) -> Result<(), ApiError> {
+    if object.creator != user_id {
+        return Err(ApiError::WithResponse(
+            StatusCode::FORBIDDEN,
+            Json(ErrorInfo {
+                error_code: ErrorCode::InsufficientPermissions,
+                error_message: Some("You do not have permission to edit this object.".to_owned()),
+            }),
+        ));
+    }
+
+    // delete all previous tags before readding
+    // would probably be faster to get existing tags and only delete / insert the diff
+    diesel::delete(tags::table)
+        .filter(tags::object.eq(object_id))
+        .execute(conn)
+        .await?;
+
+    let mut new_object: Object = object;
+
+    new_object.name = json.name;
+    new_object.description = json.description;
+    new_object.publicity = json.publicity;
+    new_object.flags = json.flags.into_iter().map(Some).collect();
+    new_object.encryption_key = json.encryption_key;
+    new_object.encryption_iv = json.encryption_iv;
+
+    new_object.updated_at = Utc::now();
+
+    // if users deletes and then uploads to same id, we need to clear delete at
+    new_object.delete_at = None;
+
+    if let Some(license_number) = get_license_from_text(conn, &json.license).await? {
+        new_object.license = license_number;
+    } else {
+        new_object.license = insert_into(licenses::table)
+            .values((
+                licenses::text.eq(&json.license),
+                licenses::id.eq(Uuid::new_v4()),
+            ))
+            .returning(licenses::id)
+            .get_result::<Uuid>(conn)
+            .await?;
+    }
+
+    insert_into(tags::table)
+        .values(
+            &json
+                .tags
+                .iter()
+                .map(|tag| (tags::tag.eq(tag), tags::object.eq(object_id)))
+                .collect::<Vec<_>>(),
+        )
+        .execute(conn)
+        .await?;
+
+    diesel::update(objects::table)
+        .filter(objects::id.eq(object_id))
+        .set(new_object)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -292,6 +296,239 @@ pub struct ObjectInfo {
     pub encryption_key: Vec<u8>,
     pub encryption_iv: Vec<u8>,
     pub tags: Vec<String>,
+}
+
+impl ObjectInfo {
+    pub fn from_object(object: Object, license: String, tags: Vec<String>) -> Self {
+        Self {
+            id: object.id,
+            name: object.name,
+            description: object.description,
+            flags: object
+                .flags
+                .iter()
+                .map(|x| x.unwrap_or(false))
+                .collect::<Vec<bool>>(),
+            updated_at: object.updated_at.timestamp().unsigned_abs(), // should never be before the epoch
+            created_at: object.created_at.timestamp().unsigned_abs(),
+            object_size: object.object_size,
+            image_size: object.image_size,
+            creator: object.creator,
+            object_type: object.object_type,
+            publicity: object.publicity,
+            license,
+            encryption_iv: object.encryption_iv,
+            encryption_key: object.encryption_key,
+            tags,
+        }
+    }
+}
+
+pub async fn get_total_uploaded_kb(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    user_id: Uuid,
+) -> Result<i64, ApiError> {
+    let total_uploaded_objects_kb = objects::table
+        .select(
+            sql::<BigInt>("CAST(")
+                .bind(diesel::dsl::sum(objects::object_size))
+                .sql(" AS BIGINT)"),
+        )
+        .filter(objects::creator.eq(user_id))
+        .filter(objects::publicity.ne(ObjectPublicity::Public.as_ref()))
+        .first::<i64>(conn)
+        .await
+        .unwrap_or(0);
+    let total_uploaded_images_kb = objects::table
+        .select(
+            sql::<BigInt>("CAST(")
+                .bind(diesel::dsl::sum(objects::image_size))
+                .sql(" AS BIGINT)"),
+        )
+        .filter(objects::creator.eq(user_id))
+        .filter(objects::publicity.ne(ObjectPublicity::Public.as_ref()))
+        .first::<i64>(conn)
+        .await
+        .unwrap_or(0);
+    Ok(total_uploaded_objects_kb + total_uploaded_images_kb)
+}
+
+pub async fn get_license_from_text(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    text: &str,
+) -> Result<Option<Uuid>, ApiError> {
+    Ok(licenses::table
+        .select(licenses::id)
+        .filter(licenses::text.eq(text))
+        .first::<Uuid>(conn)
+        .await
+        .optional()?)
+}
+
+pub async fn get_user_object_count(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    user_id: Uuid,
+) -> Result<i64, ApiError> {
+    Ok(objects::table
+        .select(diesel::dsl::count(objects::id))
+        .inner_join(users::table.on(users::id.eq(objects::creator)))
+        .filter(users::id.eq(user_id))
+        .first::<i64>(conn)
+        .await
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub async fn get_object_info_from_id(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object_id: Uuid,
+) -> Result<ObjectInfo, ApiError> {
+    let object: Option<(Object, String)> = objects::table
+        .inner_join(licenses::table)
+        .select((Object::as_select(), licenses::text))
+        .filter(objects::id.eq(object_id))
+        .first::<(Object, String)>(conn)
+        .await
+        .optional()?;
+
+    let Some((object, license)) = object else {
+        return Err(ApiError::WithCode(StatusCode::NOT_FOUND));
+    };
+
+    let tags = tags::table
+        .select(tags::tag)
+        .filter(tags::object.eq(object.id))
+        .load::<String>(conn)
+        .await?;
+    Ok(ObjectInfo::from_object(object, license, tags))
+}
+
+pub async fn get_object_from_id(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object_id: Uuid,
+) -> Result<Option<Object>, ApiError> {
+    Ok(objects::table
+        .inner_join(licenses::table)
+        .select(Object::as_select())
+        .filter(objects::id.eq(object_id))
+        .first::<Object>(conn)
+        .await
+        .optional()?)
+}
+
+async fn try_get_object_from_cache(
+    cache: &Cache<Uuid, CacheEntry>,
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object_id: Uuid,
+) -> Result<Option<Body>, ApiError> {
+    if let Some(cache_entry) = cache.get(&object_id).await {
+        if objects::table
+            .select(objects::updated_at)
+            .find(object_id)
+            .first::<DateTime<Utc>>(conn)
+            .await?
+            < cache_entry.cached_at
+        {
+            return Ok(Some(Body::from_stream(file_cache::CacheFileStream::new(
+                cache_entry.file,
+            ))));
+        }
+        cache.invalidate(&object_id).await;
+    }
+    Ok(None)
+}
+
+async fn get_s3_object_stream(
+    s3_client: &aws_sdk_s3::Client,
+    bucket: String,
+    object_id: String,
+) -> Result<Body, ApiError> {
+    let x = s3_client
+        .get_object()
+        .bucket(bucket)
+        .key(object_id)
+        .send()
+        .await?
+        .body
+        .into_async_read();
+    Ok(Body::from_stream(tokio_util::io::ReaderStream::new(x)))
+}
+
+async fn delete_s3_object(
+    s3_client: &aws_sdk_s3::Client,
+    bucket: &str,
+    object_id: String,
+) -> Result<(), ApiError> {
+    s3_client
+        .delete_object()
+        .bucket(bucket)
+        .key(object_id)
+        .send()
+        .await?;
+    Ok(())
+}
+
+async fn mark_object_updated(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object_id: Uuid,
+) -> Result<(), ApiError> {
+    diesel::update(objects::table)
+        .filter(objects::id.eq(&object_id))
+        .set((objects::verified.eq(false),))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+enum SizeTarget {
+    Object,
+    Image,
+}
+
+async fn update_object_size(
+    s3_client: &aws_sdk_s3::Client,
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    object_id: Uuid,
+    enum_str: &str,
+    target: SizeTarget,
+) -> Result<(), ApiError> {
+    match target {
+        SizeTarget::Object => {
+            diesel::update(objects::table)
+                .filter(objects::id.eq(&object_id))
+                .set((
+                    objects::object_size.eq(s3_client
+                        .head_object()
+                        .bucket(enum_str)
+                        .key(object_id.to_string())
+                        .send()
+                        .await?
+                        .content_length()
+                        .unwrap_or(MAX_OBJECT_SIZE_KB)),
+                    objects::updated_at.eq(diesel::dsl::now),
+                ))
+                .execute(conn)
+                .await?;
+        }
+        SizeTarget::Image => {
+            diesel::update(objects::table)
+                .filter(objects::id.eq(&object_id))
+                .set((
+                    objects::image_size.eq(s3_client
+                        .head_object()
+                        .bucket(enum_str)
+                        .key(object_id.to_string())
+                        .send()
+                        .await?
+                        .content_length()
+                        .unwrap_or(MAX_OBJECT_SIZE_KB)),
+                    objects::updated_at.eq(diesel::dsl::now),
+                ))
+                .execute(conn)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn get_object_info(
@@ -315,29 +552,9 @@ pub async fn get_object_info(
         let tags = tags::table
             .select(tags::tag)
             .filter(tags::object.eq(object.id))
-            .load(&mut conn)
+            .load::<String>(&mut conn)
             .await?;
-        Ok(Json(ObjectInfo {
-            id: object.id,
-            name: object.name,
-            description: object.description,
-            flags: object
-                .flags
-                .iter()
-                .map(|x| x.unwrap_or(false))
-                .collect::<Vec<bool>>(),
-            updated_at: object.updated_at.timestamp().unsigned_abs(),
-            created_at: object.created_at.timestamp().unsigned_abs(),
-            object_size: object.object_size,
-            image_size: object.image_size,
-            creator: object.creator,
-            object_type: object.object_type,
-            publicity: object.publicity,
-            license,
-            encryption_iv: object.encryption_iv,
-            encryption_key: object.encryption_key,
-            tags,
-        }))
+        Ok(Json(ObjectInfo::from_object(object, license, tags)))
     } else {
         Err(ApiError::WithResponse(
             StatusCode::NOT_FOUND,
@@ -353,45 +570,33 @@ pub async fn get_object_file(
     State(state): State<Arc<AppState>>,
     Path((object_type, object_id)): Path<(models::ObjectType, Uuid)>,
 ) -> Result<Body, ApiError> {
-    let enum_str: &'static str = match object_type {
-        models::ObjectType::World => "worlds",
-        models::ObjectType::Avatar => "avatars",
-    };
-    if let Some(cache_entry) = state.object_cache.get(&object_id).await {
-        let mut conn = state.pool.get().await?;
+    let enum_str: &'static str = object_type.as_bucket_str(Bucket::Base);
 
-        if objects::table
-            .select(objects::updated_at)
-            .find(object_id)
-            .first::<DateTime<Utc>>(&mut conn)
-            .await
-            .map(|updated_at| updated_at < cache_entry.cached_at)?
-        {
-            return Ok(Body::from_stream(file_cache::CacheFileStream::new(
-                cache_entry.file,
-            )));
-        }
-        state.object_cache.invalidate(&object_id).await;
-    }
+    let mut conn = state.pool.get().await?;
+    if let Some(body) = try_get_object_from_cache(&state.object_cache, &mut conn, object_id).await?
     {
-        let state = state.clone();
-        let object_id = object_id.clone();
-        let _ = spawn(async move {
-            let _ =
-                file_cache::cache_object(state.clone(), &state.object_cache, object_id, enum_str)
-                    .await;
-        });
+        return Ok(body);
     }
 
-    let object = state
-        .s3_client
-        .get_object()
-        .bucket(enum_str.to_owned().to_lowercase())
-        .key(object_id.to_string())
-        .send()
-        .await?;
-    let x = object.body.into_async_read();
-    Ok(Body::from_stream(tokio_util::io::ReaderStream::new(x)))
+    // todo: check if getting from s3 twice is actually faster than caching and then returning that cached file
+
+    let thread_state = state.clone();
+    std::mem::drop(spawn(async move {
+        let _ = file_cache::cache_object(
+            &thread_state.s3_client,
+            &thread_state.object_cache,
+            object_id,
+            enum_str,
+        )
+        .await;
+    }));
+
+    get_s3_object_stream(
+        &state.s3_client,
+        enum_str.to_string(),
+        object_id.to_string(),
+    )
+    .await
 }
 
 pub async fn change_object_file(
@@ -402,69 +607,28 @@ pub async fn change_object_file(
 ) -> Result<(), ApiError> {
     let mut conn = state.pool.get().await?;
 
-    if let Some(object) = objects::table
-        .select(Object::as_select())
-        .filter(objects::id.eq(&object_id))
-        .filter(objects::object_type.eq(object_type.as_ref()))
-        .first(&mut conn)
-        .await
-        .optional()? as Option<Object>
+    if let Some(object) = get_object_from_id(&mut conn, object_id).await?
+        && object.object_type == object_type.as_ref()
     {
         if object.creator != user_id {
             return Err(ApiError::WithResponse(
                 StatusCode::FORBIDDEN,
                 Json(ErrorInfo {
                     error_code: ErrorCode::InsufficientPermissions,
-                    error_message: Some(
-                        "You do not have permission to edit this object.".to_owned(),
-                    ),
+                    error_message: Some("You do not own this object.".to_owned()),
                 }),
             ));
         }
 
         state.object_cache.invalidate(&object_id).await;
 
+        let enum_str: &'static str = object_type.as_bucket_str(Bucket::Base);
+        let total_uploaded_kb = get_total_uploaded_kb(&mut conn, user_id).await?;
+
+        // must be visible before upload starts
+        mark_object_updated(&mut conn, object_id).await?;
+
         let stream = body.into_data_stream();
-
-        let enum_str: &'static str = match object_type {
-            models::ObjectType::World => "worlds",
-            models::ObjectType::Avatar => "avatars",
-        };
-
-        diesel::update(objects::table)
-            .filter(objects::id.eq(&object_id))
-            .filter(objects::object_type.eq(object_type.as_ref()))
-            .set((
-                objects::verified.eq(false),
-                objects::updated_at.eq(Utc::now()),
-            ))
-            .execute(&mut conn)
-            .await?;
-
-        let total_uploaded_objects_kb = objects::table
-            .select(
-                sql::<BigInt>("CAST(")
-                    .bind(diesel::dsl::sum(objects::object_size))
-                    .sql(" AS BIGINT)"),
-            )
-            .filter(objects::creator.eq(user_id))
-            .filter(objects::publicity.ne(ObjectPublicity::Public.as_ref()))
-            .get_result::<i64>(&mut conn)
-            .await
-            .unwrap_or(0);
-        let total_uploaded_images_kb = objects::table
-            .select(
-                sql::<BigInt>("CAST(")
-                    .bind(diesel::dsl::sum(objects::image_size))
-                    .sql(" AS BIGINT)"),
-            )
-            .filter(objects::creator.eq(user_id))
-            .filter(objects::publicity.ne(ObjectPublicity::Public.as_ref()))
-            .get_result::<i64>(&mut conn)
-            .await
-            .unwrap_or(0);
-        let total_uploaded_kb = total_uploaded_objects_kb + total_uploaded_images_kb;
-
         upload_object_stream(
             &state.s3_client,
             enum_str,
@@ -472,48 +636,30 @@ pub async fn change_object_file(
             &mut tokio_util::io::StreamReader::new(stream.map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "no error handling here")
             })),
-            (MAX_TOTAL_UPLOADED_KB - total_uploaded_kb as usize).min(MAX_OBJECT_SIZE_KB),
+            (MAX_TOTAL_UPLOADED_KB - total_uploaded_kb).min(MAX_OBJECT_SIZE_KB),
         )
         .await?;
 
-        diesel::update(objects::table)
-            .filter(objects::id.eq(&object_id))
-            .filter(objects::object_type.eq(object_type.as_ref()))
-            .set(
-                objects::object_size.eq(state
-                    .s3_client
-                    .head_object()
-                    .bucket(enum_str.to_lowercase())
-                    .key(object_id.to_string())
-                    .send()
-                    .await?
-                    .content_length()
-                    .unwrap_or_default()),
-            )
-            .execute(&mut conn)
-            .await?;
+        if let Err(e) = update_object_size(
+            &state.s3_client,
+            &mut conn,
+            object_id,
+            enum_str,
+            SizeTarget::Object,
+        )
+        .await
+        {
+            // delete the object from S3 if the transaction fails
+            // discard error to avoid masking the original cause
+            let _ = delete_s3_object(&state.s3_client, enum_str, object_id.to_string()).await;
+            return Err(e);
+        }
 
         state.server_variant_cache.invalidate(&object.id).await;
 
-        let enum_str: &'static str = match object
-            .object_type
-            .as_str()
-            .try_into()
-            .map_err(|_| ApiError::WithCode(StatusCode::INTERNAL_SERVER_ERROR))?
-        {
-            ObjectType::World => "worlds",
-            ObjectType::Avatar => "avatars",
-        };
-        let enum_str = enum_str.to_owned() + "-server";
+        let server_enum_str = object_type.as_bucket_str(Bucket::ServerVariant);
 
-        state
-            .s3_client
-            .delete_object()
-            .bucket(&enum_str.to_lowercase())
-            .key(object_id)
-            .send()
-            .await
-            .unwrap();
+        delete_s3_object(&state.s3_client, server_enum_str, object_id.to_string()).await?;
     } else {
         return Err(ApiError::WithResponse(
             StatusCode::NOT_FOUND,
@@ -531,100 +677,66 @@ pub async fn get_object_server_variant_file(
     State(state): State<Arc<AppState>>,
     Path((object_type, object_id)): Path<(models::ObjectType, Uuid)>,
 ) -> Result<Body, ApiError> {
-    let enum_str: &'static str = match object_type {
-        models::ObjectType::World => "worlds",
-        models::ObjectType::Avatar => "avatars",
-    };
-    let enum_str = enum_str.to_owned() + "-server";
+    let enum_str: &'static str = object_type.as_bucket_str(Bucket::ServerVariant);
 
-    if let Some(cache_entry) = state.server_variant_cache.get(&object_id).await {
-        let mut conn = state.pool.get().await?;
-
-        if objects::table
-            .select(objects::updated_at)
-            .find(object_id)
-            .first::<DateTime<Utc>>(&mut conn)
-            .await
-            .map(|updated_at| updated_at < cache_entry.cached_at)?
-        {
-            return Ok(Body::from_stream(file_cache::CacheFileStream::new(
-                cache_entry.file,
-            )));
-        }
-        state.server_variant_cache.invalidate(&object_id).await;
-    }
+    let mut conn = state.pool.get().await?;
+    if let Some(body) =
+        try_get_object_from_cache(&state.server_variant_cache, &mut conn, object_id).await?
     {
-        let state = state.clone();
-        let object_id = object_id.clone();
-        let enum_str = enum_str.clone();
-        let _ = spawn(async move {
-            let _ = file_cache::cache_object(
-                state.clone(),
-                &state.server_variant_cache,
-                object_id,
-                &enum_str,
-            )
-            .await;
-        });
+        return Ok(body);
     }
 
-    let object = state
-        .s3_client
-        .get_object()
-        .bucket(enum_str.to_lowercase())
-        .key(object_id.to_string())
-        .send()
-        .await?;
-    let x = object.body.into_async_read();
-    Ok(Body::from_stream(tokio_util::io::ReaderStream::new(x)))
+    // todo: check if getting from s3 twice is actually faster than caching and then returning that cached file
+
+    let thread_state = state.clone();
+    std::mem::drop(spawn(async move {
+        let _ = file_cache::cache_object(
+            &thread_state.s3_client,
+            &thread_state.server_variant_cache,
+            object_id,
+            enum_str,
+        )
+        .await;
+    }));
+
+    get_s3_object_stream(
+        &state.s3_client,
+        enum_str.to_string(),
+        object_id.to_string(),
+    )
+    .await
 }
 
 pub async fn get_object_image(
     State(state): State<Arc<AppState>>,
     Path((object_type, object_id)): Path<(models::ObjectType, Uuid)>,
 ) -> Result<Body, ApiError> {
-    let enum_str: &'static str = match object_type {
-        models::ObjectType::World => "worlds",
-        models::ObjectType::Avatar => "avatars",
-    };
-    let enum_str = enum_str.to_owned() + "-images";
+    let enum_str: &'static str = object_type.as_bucket_str(Bucket::Image);
 
-    if let Some(cache_entry) = state.image_cache.get(&object_id).await {
-        let mut conn = state.pool.get().await?;
-
-        if objects::table
-            .select(objects::updated_at)
-            .find(object_id)
-            .first::<DateTime<Utc>>(&mut conn)
-            .await
-            .map(|updated_at| updated_at < cache_entry.cached_at)?
-        {
-            return Ok(Body::from_stream(file_cache::CacheFileStream::new(
-                cache_entry.file,
-            )));
-        }
-        state.image_cache.invalidate(&object_id).await;
-    }
-    {
-        let state = state.clone();
-        let object_id = object_id.clone();
-        let enum_str = enum_str.clone();
-        let _ = spawn(async move {
-            let _ =
-                file_cache::cache_object(state.clone(), &state.image_cache, object_id, &enum_str)
-                    .await;
-        });
+    let mut conn = state.pool.get().await?;
+    if let Some(body) = try_get_object_from_cache(&state.image_cache, &mut conn, object_id).await? {
+        return Ok(body);
     }
 
-    let object = state
-        .s3_client
-        .get_object()
-        .bucket(enum_str.to_lowercase())
-        .key(object_id.to_string())
-        .send()
-        .await?;
-    let x = object.body.into_async_read();
-    Ok(Body::from_stream(tokio_util::io::ReaderStream::new(x)))
+    // todo: check if getting from s3 twice is actually faster than caching and then returning that cached file
+
+    let thread_state = state.clone();
+    std::mem::drop(spawn(async move {
+        let _ = file_cache::cache_object(
+            &thread_state.s3_client,
+            &thread_state.image_cache,
+            object_id,
+            enum_str,
+        )
+        .await;
+    }));
+
+    get_s3_object_stream(
+        &state.s3_client,
+        enum_str.to_string(),
+        object_id.to_string(),
+    )
+    .await
 }
 
 pub async fn change_object_image(
@@ -635,96 +747,50 @@ pub async fn change_object_image(
 ) -> Result<(), ApiError> {
     let mut conn = state.pool.get().await?;
 
-    if let Some(object) = objects::table
-        .select(Object::as_select())
-        .filter(objects::id.eq(&object_id))
-        .filter(objects::object_type.eq(object_type.as_ref()))
-        .first(&mut conn)
-        .await
-        .optional()?
+    if let Some(object) = get_object_from_id(&mut conn, object_id).await?
+        && object.object_type == object_type.as_ref()
     {
         if object.creator != user_id {
             return Err(ApiError::WithResponse(
                 StatusCode::FORBIDDEN,
                 Json(ErrorInfo {
                     error_code: ErrorCode::InsufficientPermissions,
-                    error_message: Some(
-                        "You do not have permission to edit this object.".to_owned(),
-                    ),
+                    error_message: Some("You do not own this object.".to_owned()),
                 }),
             ));
         }
 
         state.image_cache.invalidate(&object_id).await;
 
+        let enum_str: &'static str = object_type.as_bucket_str(Bucket::Image);
+        let total_uploaded_kb = get_total_uploaded_kb(&mut conn, user_id).await?;
+
         let stream = body.into_data_stream();
-
-        let enum_str: &'static str = match object_type {
-            ObjectType::World => "worlds",
-            ObjectType::Avatar => "avatars",
-        };
-
-        diesel::update(objects::table)
-            .filter(objects::id.eq(&object_id))
-            .filter(objects::object_type.eq(object_type.as_ref()))
-            .set((
-                objects::verified.eq(false),
-                objects::updated_at.eq(Utc::now()),
-            ))
-            .execute(&mut conn)
-            .await?;
-
-        let total_uploaded_objects_kb = objects::table
-            .select(
-                sql::<BigInt>("CAST(")
-                    .bind(diesel::dsl::sum(objects::object_size))
-                    .sql(" AS BIGINT)"),
-            )
-            .filter(objects::creator.eq(user_id))
-            .filter(objects::publicity.ne(ObjectPublicity::Public.as_ref()))
-            .get_result::<i64>(&mut conn)
-            .await
-            .unwrap_or(0);
-        let total_uploaded_images_kb = objects::table
-            .select(
-                sql::<BigInt>("CAST(")
-                    .bind(diesel::dsl::sum(objects::image_size))
-                    .sql(" AS BIGINT)"),
-            )
-            .filter(objects::creator.eq(user_id))
-            .filter(objects::publicity.ne(ObjectPublicity::Public.as_ref()))
-            .get_result::<i64>(&mut conn)
-            .await
-            .unwrap_or(0);
-        let total_uploaded_kb = total_uploaded_objects_kb + total_uploaded_images_kb;
-
         upload_object_stream(
             &state.s3_client,
-            &(enum_str.to_owned() + "-images"),
+            enum_str,
             &object_id.to_string(),
             &mut tokio_util::io::StreamReader::new(stream.map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "no error handling here")
             })),
-            (MAX_TOTAL_UPLOADED_KB - total_uploaded_kb as usize).min(MAX_OBJECT_SIZE_KB),
+            (MAX_TOTAL_UPLOADED_KB - total_uploaded_kb).min(MAX_OBJECT_SIZE_KB),
         )
         .await?;
 
-        diesel::update(objects::table)
-            .filter(objects::id.eq(&object_id))
-            .filter(objects::object_type.eq(object_type.as_ref()))
-            .set(
-                objects::image_size.eq(state
-                    .s3_client
-                    .head_object()
-                    .bucket(&(enum_str.to_owned().to_lowercase() + "-images"))
-                    .key(object_id.to_string())
-                    .send()
-                    .await?
-                    .content_length()
-                    .unwrap_or_default()),
-            )
-            .execute(&mut conn)
-            .await?;
+        if let Err(e) = update_object_size(
+            &state.s3_client,
+            &mut conn,
+            object_id,
+            enum_str,
+            SizeTarget::Image,
+        )
+        .await
+        {
+            // delete the object from S3 if the transaction fails
+            // discard error to avoid masking the original cause
+            let _ = delete_s3_object(&state.s3_client, enum_str, object_id.to_string()).await;
+            return Err(e);
+        }
     } else {
         return Err(ApiError::WithResponse(
             StatusCode::NOT_FOUND,
@@ -743,11 +809,13 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
     bucket: &str,
     key: &str,
     stream: &mut S,
-    max_object_size: usize,
+    max_object_size: i64,
 ) -> Result<(), ApiError> {
     // 10MB
     const CHUNK_SIZE: usize = 10 * 1024 * 1024;
     const MAX_PUT_SIZE: usize = CHUNK_SIZE * 2;
+
+    let max_object_size = usize::try_from(max_object_size).unwrap_or_default();
 
     // dont bother with multipart if smaller than MAX_PUT_SIZE
     let mut first_chunk = vec![0u8; MAX_PUT_SIZE];
@@ -804,7 +872,7 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
 
     let mut parts: Vec<aws_sdk_s3::types::CompletedPart> = vec![];
 
-    for chunk in first_chunk.chunks_exact(CHUNK_SIZE) {
+    for chunk in first_chunk.as_chunks::<CHUNK_SIZE>().0 {
         object_size += CHUNK_SIZE;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let part_number = parts.len() as i32 + 1;
@@ -814,7 +882,7 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
             .key(key)
             .part_number(part_number)
             .upload_id(&upload_id)
-            .body(ByteStream::from(chunk.to_owned()))
+            .body(ByteStream::from(chunk.to_vec()))
             .send()
             .await?;
         let part = aws_sdk_s3::types::CompletedPart::builder()
@@ -827,9 +895,9 @@ pub async fn upload_object_stream<S: AsyncRead + Unpin + Send>(
         parts.push(part);
     }
 
-    let remainder = first_chunk.chunks_exact(CHUNK_SIZE).remainder();
+    let remainder = first_chunk.as_chunks::<CHUNK_SIZE>().1;
     let remainder_len = remainder.len();
-    let mut chunk = remainder.iter().copied().collect::<Vec<_>>();
+    let mut chunk = remainder.to_vec();
     chunk.resize(CHUNK_SIZE, 0);
     let mut total_read_size = remainder_len;
 
@@ -937,7 +1005,7 @@ pub async fn delete_object(
         .filter(objects::id.eq(&object_id))
         .filter(objects::object_type.eq(object_type.as_ref()))
         .filter(objects::delete_at.is_null())
-        .first(&mut conn)
+        .first::<Object>(&mut conn)
         .await
         .optional()?
     {
@@ -952,22 +1020,22 @@ pub async fn delete_object(
                 .await?;
             Ok(())
         } else {
-            return Err(ApiError::WithResponse(
+            Err(ApiError::WithResponse(
                 StatusCode::FORBIDDEN,
                 Json(ErrorInfo {
                     error_code: ErrorCode::InsufficientPermissions,
                     error_message: Some("You are not authorized to delete this object".to_string()),
                 }),
-            ));
+            ))
         }
     } else {
-        return Err(ApiError::WithResponse(
+        Err(ApiError::WithResponse(
             StatusCode::NOT_FOUND,
             Json(ErrorInfo {
                 error_code: ErrorCode::DosentExist,
                 error_message: Some("This object does not exist".to_string()),
             }),
-        ));
+        ))
     }
 }
 

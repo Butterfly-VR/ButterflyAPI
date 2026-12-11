@@ -2,6 +2,7 @@
 
 use crate::hash::HASHER_MEMORY;
 use axum::Json;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Router, http, routing::get};
@@ -53,9 +54,11 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: u32 = 10;
 
 // combined should be < deployment cache volume size
-const OBJECT_CACHE_SIZE_KB: u64 = 1024 * 1024 * 8;
-const IMAGE_CACHE_SIZE_KB: u64 = 1024 * 1024;
-const SERVER_VARIANT_CACHE_SIZE_KB: u64 = 1024 * 256;
+const OBJECT_CACHE_SIZE_KB: u32 = 1024 * 1024 * 8;
+const IMAGE_CACHE_SIZE_KB: u32 = 1024 * 1024;
+const SERVER_VARIANT_CACHE_SIZE_KB: u32 = 1024 * 256;
+
+const MAX_CACHE_ENTRIES: u32 = 10000;
 
 // argon2 needs to allocate a lot of memory for hashing,
 // since allocating at runtime is slow
@@ -118,6 +121,40 @@ struct AppState {
     last_health_check: RwLock<Instant>,
 }
 
+impl AppState {
+    pub async fn new(
+        pool: Pool<AsyncDieselConnectionManager<AsyncPgConnection>>,
+        s3_client: aws_sdk_s3::Client,
+    ) -> Self {
+        let kube_client = kube::Client::try_default()
+            .await
+            .expect("failed to connect to the kube api");
+
+        let cache_template = |capacity| {
+            moka::future::Cache::builder()
+                .max_capacity(capacity)
+                .initial_capacity(usize::try_from(MAX_CACHE_ENTRIES).unwrap())
+                .weigher(|_, v: &CacheEntry| {
+                    v.size_kb.min(OBJECT_CACHE_SIZE_KB / MAX_CACHE_ENTRIES)
+                })
+        };
+
+        Self {
+            pool,
+            s3_client,
+            kube_client,
+            hasher_memory: std::array::from_fn(|_| {
+                Mutex::new(vec![argon2::Block::new(); HASHER_MEMORY as usize].into_boxed_slice())
+            }),
+            user_rate_limits: RwLock::new(HashMap::with_capacity(1024)),
+            object_cache: cache_template(u64::from(OBJECT_CACHE_SIZE_KB)).build(),
+            image_cache: cache_template(u64::from(IMAGE_CACHE_SIZE_KB)).build(),
+            server_variant_cache: cache_template(u64::from(SERVER_VARIANT_CACHE_SIZE_KB)).build(),
+            last_health_check: RwLock::new(Instant::now()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     cached_at: DateTime<Utc>,
@@ -150,7 +187,6 @@ async fn main() {
         .unwrap();
 
     let _ = dotenv();
-
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
 
     let pool = Pool::builder()
@@ -168,88 +204,19 @@ async fn main() {
         return;
     }
 
-    let kube_client = kube::Client::try_default()
-        .await
-        .expect("failed to connect to the kube api");
-
-    let app_state: Arc<AppState> = Arc::new(AppState {
-        pool,
-        s3_client,
-        kube_client,
-        hasher_memory: std::array::from_fn(|_| {
-            Mutex::new(vec![argon2::Block::new(); HASHER_MEMORY as usize].into_boxed_slice())
-        }),
-        user_rate_limits: RwLock::new(HashMap::with_capacity(1024)),
-        object_cache: moka::future::Cache::builder()
-            .max_capacity(OBJECT_CACHE_SIZE_KB)
-            .initial_capacity(1000)
-            // max of 1000 entries
-            .weigher(|_, v: &CacheEntry| v.size_kb.min((OBJECT_CACHE_SIZE_KB / 1000) as u32))
-            .build(),
-        image_cache: moka::future::Cache::builder()
-            .max_capacity(IMAGE_CACHE_SIZE_KB)
-            .initial_capacity(1000)
-            // max of 1000 entries
-            .weigher(|_, v: &CacheEntry| v.size_kb.min((IMAGE_CACHE_SIZE_KB / 1000) as u32))
-            .build(),
-        server_variant_cache: moka::future::Cache::builder()
-            .max_capacity(SERVER_VARIANT_CACHE_SIZE_KB)
-            .initial_capacity(1000)
-            // max of 1000 entries
-            .weigher(|_, v: &CacheEntry| {
-                v.size_kb.min((SERVER_VARIANT_CACHE_SIZE_KB / 1000) as u32)
-            })
-            .build(),
-        last_health_check: RwLock::new(Instant::now()),
-    });
-
-    let health_check_state = app_state.clone();
+    let app_state = Arc::new(AppState::new(pool, s3_client).await);
 
     let app = Router::new()
         .route(ROUTE_ORIGIN, get(async move || http::StatusCode::OK))
         .route(
             HEALTH_CHECK_ORIGIN,
-            get(async move || {
-                // endpoint is public so we need to avoid spamming health checks
-                if Instant::now().duration_since(*health_check_state.last_health_check.read().await)
-                    < HEALTH_CHECK_INTERVAL
-                {
-                    return http::StatusCode::OK;
-                }
-                *health_check_state.last_health_check.write().await = Instant::now();
-
-                // check the database connection and clients
-                let _ = black_box(
-                    schema::users::table
-                        .select(schema::users::id)
-                        .limit(1)
-                        .execute(&mut health_check_state.pool.get().await.unwrap())
-                        .await
-                        .unwrap(),
-                );
-                let _ = black_box(
-                    health_check_state
-                        .s3_client
-                        .list_buckets()
-                        .send()
-                        .await
-                        .unwrap(),
-                );
-                let _ = black_box(
-                    health_check_state
-                        .kube_client
-                        .list_api_groups()
-                        .await
-                        .unwrap(),
-                );
-                http::StatusCode::OK
-            }),
+            get(health_check).with_state(app_state.clone()),
         )
-        .route(COFFEE_ORIGIN, get(|| async { http::StatusCode::FORBIDDEN }))
         .route(
-            COFFEE_ORIGIN2,
+            COFFEE_ORIGIN,
             get(|| async { http::StatusCode::IM_A_TEAPOT }),
         )
+        .route(COFFEE_ORIGIN2, get(|| async { "a coffee" }))
         .nest(ROUTE_ORIGIN, users::users_router(app_state.clone()))
         .nest(ROUTE_ORIGIN, tokens::tokens_router(app_state.clone()))
         .nest(ROUTE_ORIGIN, objects::objects_router(app_state.clone()))
@@ -278,4 +245,43 @@ async fn main() {
     )
     .await
     .unwrap();
+}
+
+#[axum::debug_handler]
+async fn health_check(health_check_state: State<Arc<AppState>>) -> http::StatusCode {
+    {
+        // endpoint is public so we need to avoid spamming health checks
+        if Instant::now().duration_since(*health_check_state.last_health_check.read().await)
+            < HEALTH_CHECK_INTERVAL
+        {
+            return http::StatusCode::OK;
+        }
+        *health_check_state.last_health_check.write().await = Instant::now();
+
+        // check the database connection and clients
+        let _ = black_box(
+            schema::users::table
+                .select(schema::users::id)
+                .limit(1)
+                .execute(&mut health_check_state.pool.get().await.unwrap())
+                .await
+                .unwrap(),
+        );
+        let _ = black_box(
+            health_check_state
+                .s3_client
+                .list_buckets()
+                .send()
+                .await
+                .unwrap(),
+        );
+        let _ = black_box(
+            health_check_state
+                .kube_client
+                .list_api_groups()
+                .await
+                .unwrap(),
+        );
+        http::StatusCode::OK
+    }
 }

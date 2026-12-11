@@ -38,26 +38,16 @@ pub async fn hash_password(
     slt: [u8; 64],
 ) -> Result<Vec<u8>, ()> {
     spawn_blocking(move || {
-        let mut block = loop {
-            let mut block = None;
-            for lock in &state.hasher_memory {
-                if let Ok(b) = lock.try_lock() {
-                    block = Some(b);
-                    break;
-                }
-            }
-            if block.is_some() {
-                break block.unwrap();
-            } else {
-                // no lock available, choose a random one and block until it's available
-                break state
-                    .hasher_memory
-                    .choose(&mut rand::rng())
-                    .unwrap()
-                    .lock()
-                    .unwrap();
-            }
-        };
+        let block = state.hasher_memory.iter().find_map(|x| x.try_lock().ok());
+        let mut block = block.unwrap_or_else(|| {
+            state
+                .hasher_memory
+                .choose(&mut rand::rng())
+                .unwrap()
+                .lock()
+                .unwrap()
+        });
+
         let mut out = vec![0_u8; 64];
         if Argon2::new(HASHER_ALGORITHM, HASHER_VERSION, HASHER_PARAMETERS.clone())
             .hash_password_into_with_memory(&pwd, &slt, &mut out, &mut **block)

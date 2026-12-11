@@ -24,6 +24,7 @@ use diesel::delete;
 use diesel::insert_into;
 use diesel::prelude::*;
 use diesel::update;
+use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
 use serde::Deserialize;
 use serde::Serialize;
@@ -108,24 +109,25 @@ pub async fn moderator_search(
     if let Some(target_id) = request.target_id {
         return Ok(Json(
             match request.search_type {
-                SearchType::Objects => [objects::table
-                    .select((objects::id, objects::creator, objects::name))
-                    .distinct_on(objects::id)
-                    .filter(objects::id.eq(target_id))
-                    .first::<(Uuid, Uuid, String)>(&mut conn)
-                    .await
-                    .optional()?]
-                .into_iter()
+                SearchType::Objects => std::iter::once(
+                    objects::table
+                        .select((objects::id, objects::creator, objects::name))
+                        .find(target_id)
+                        .first::<(Uuid, Uuid, String)>(&mut conn)
+                        .await
+                        .optional()?,
+                )
                 .flatten()
                 .map(ModerationShortResult::from)
                 .collect::<Vec<ModerationShortResult>>(),
-                SearchType::Users => [users::table
-                    .select((users::id, users::username))
-                    .filter(users::id.eq(target_id))
-                    .first::<(Uuid, String)>(&mut conn)
-                    .await
-                    .optional()?]
-                .into_iter()
+                SearchType::Users => std::iter::once(
+                    users::table
+                        .select((users::id, users::username))
+                        .find(target_id)
+                        .first::<(Uuid, String)>(&mut conn)
+                        .await
+                        .optional()?,
+                )
                 .flatten()
                 .map(ModerationShortResult::from)
                 .collect::<Vec<ModerationShortResult>>(),
@@ -196,7 +198,6 @@ pub async fn moderate_object(
                 .set(objects::delete_at.eq(Utc::now()))
                 .execute(&mut conn)
                 .await?;
-            Ok(())
         }
         ObjectActions::Verify => {
             update(objects::table)
@@ -204,9 +205,9 @@ pub async fn moderate_object(
                 .set(objects::verified.eq(true))
                 .execute(&mut conn)
                 .await?;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
@@ -245,23 +246,27 @@ pub async fn moderate_user(
                 .await?;
         }
         UserModerationType::Ban => {
-            insert_into(moderations::table)
-                .values(Moderation {
-                    id: Uuid::new_v4(),
-                    target: request.target,
-                    moderator: Some(user_id),
-                    type_: request.moderation_type.as_ref().to_string(),
-                    expires: request
-                        .expiry_utc
-                        .and_then(|x| DateTime::from_timestamp_secs(x as i64)),
-                    details: request.reason,
-                })
-                .execute(&mut conn)
-                .await?;
-            delete(tokens::table)
-                .filter(tokens::user.eq(request.target))
-                .execute(&mut conn)
-                .await?;
+            conn.transaction::<(), diesel::result::Error, _>(async |conn| {
+                insert_into(moderations::table)
+                    .values(Moderation {
+                        id: Uuid::new_v4(),
+                        target: request.target,
+                        moderator: Some(user_id),
+                        type_: request.moderation_type.as_ref().to_string(),
+                        expires: request
+                            .expiry_utc
+                            .and_then(|x| DateTime::from_timestamp_secs(x.cast_signed() as i64)),
+                        details: request.reason,
+                    })
+                    .execute(conn)
+                    .await?;
+                delete(tokens::table)
+                    .filter(tokens::user.eq(request.target))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+            .await?;
         }
     }
     Ok(())
@@ -284,7 +289,7 @@ pub async fn aquire_object_token(
     let Some((object_id, creator)) = (objects::table)
         .select((objects::id, objects::creator))
         .filter(objects::verified.eq(false))
-        .first(&mut conn)
+        .first::<(Uuid, Uuid)>(&mut conn)
         .await
         .optional()?
     else {
@@ -302,17 +307,17 @@ pub async fn aquire_object_token(
     insert_into(object_download_tokens::table)
         .values(ObjectDownloadToken {
             token: id,
-            object_id: object_id,
+            object_id,
             current_step: 0,
             expiry: Utc::now() + TOKEN_EXPIRY,
         })
         .execute(&mut conn)
         .await?;
-    return Ok(Json(ObjectTokenResponse {
+    Ok(Json(ObjectTokenResponse {
         token: id,
         object_id,
         creator,
-    }));
+    }))
 }
 
 pub fn moderation_router(app_state: Arc<AppState>) -> Router {

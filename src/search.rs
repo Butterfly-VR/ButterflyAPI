@@ -47,7 +47,7 @@ pub struct SearchResult {
     pub avatars: Option<Vec<ShortObject>>,
 }
 
-#[derive(PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum FilterObjectTypes {
     World,
     Avatar,
@@ -234,7 +234,7 @@ pub async fn search_users(
             _ => {}
         }
     }
-    query.load(conn).await.unwrap_or_default()
+    query.load::<PublicUserInfo>(conn).await.unwrap_or_default()
 }
 
 pub fn search_router(app_state: Arc<AppState>) -> Router {

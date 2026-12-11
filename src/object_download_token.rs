@@ -50,7 +50,7 @@ pub async fn get_object_info_from_token(
         .filter(object_download_tokens::token.eq(token))
         .filter(object_download_tokens::expiry.gt(Utc::now()))
         .filter(object_download_tokens::current_step.eq(0))
-        .first(&mut conn)
+        .first::<(Object, String)>(&mut conn)
         .await
         .optional()?
     else {
@@ -67,7 +67,7 @@ pub async fn get_object_info_from_token(
         id: object.id,
         name: object.name,
         verified: object.verified,
-        creator: creator,
+        creator,
         object_type: object.object_type,
         encryption_key: object.encryption_key,
         encryption_iv: object.encryption_iv,
@@ -79,7 +79,7 @@ pub async fn get_object_info_from_token(
         .execute(&mut conn)
         .await?;
 
-    return Ok(Json(object_info));
+    Ok(Json(object_info))
 }
 
 pub async fn get_object_from_token(
@@ -94,7 +94,7 @@ pub async fn get_object_from_token(
         .filter(object_download_tokens::token.eq(token))
         .filter(object_download_tokens::expiry.gt(Utc::now()))
         .filter(object_download_tokens::current_step.eq(1))
-        .first(&mut conn)
+        .first::<Object>(&mut conn)
         .await
         .optional()?
     else {
@@ -146,7 +146,7 @@ pub async fn change_object_server_variant_file(
         .filter(object_download_tokens::token.eq(token))
         .filter(object_download_tokens::expiry.gt(Utc::now()))
         .filter(object_download_tokens::current_step.eq(2))
-        .first(&mut conn)
+        .first::<Object>(&mut conn)
         .await
         .optional()?
     else {
@@ -183,7 +183,7 @@ pub async fn change_object_server_variant_file(
         &mut tokio_util::io::StreamReader::new(stream.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no error handling here")
         })),
-        object.object_size as usize / 1024,
+        object.object_size / 1024,
     )
     .await?;
 

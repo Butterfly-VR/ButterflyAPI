@@ -4,22 +4,43 @@ use serde::{Deserialize, Serialize};
 use strum_macros::{AsRefStr, EnumString, IntoStaticStr};
 use uuid::Uuid;
 
+#[allow(clippy::wildcard_imports)]
 use crate::schema::*;
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum ObjectType {
     World,
     Avatar,
 }
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+pub enum Bucket {
+    Base,
+    Image,
+    ServerVariant,
+}
+
+impl ObjectType {
+    #[must_use]
+    pub const fn as_bucket_str(&self, bucket: Bucket) -> &'static str {
+        match (self, bucket) {
+            (Self::World, Bucket::Base) => "worlds",
+            (Self::Avatar, Bucket::Base) => "avatars",
+            (Self::World, Bucket::Image) => "worlds-images",
+            (Self::Avatar, Bucket::Image) => "avatars-images",
+            (Self::World, Bucket::ServerVariant) => "worlds-server",
+            (Self::Avatar, Bucket::ServerVariant) => "avatars-server",
+        }
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum PermissionsLevel {
     Default,
     Moderator,
     Admin,
 }
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum InstancePublicity {
     InviteOnly,
     Friends,
@@ -27,7 +48,7 @@ pub enum InstancePublicity {
     Public,
 }
 
-#[derive(Deserialize, PartialEq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
+#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy, EnumString, AsRefStr, IntoStaticStr)]
 pub enum ObjectPublicity {
     Private,
     Friends,
@@ -68,6 +89,43 @@ pub struct Object {
     pub encryption_key: Vec<u8>,
     pub encryption_iv: Vec<u8>,
     pub delete_at: Option<DateTime<Utc>>,
+}
+
+impl Object {
+    #[must_use]
+    pub fn new(
+        object_id: Uuid,
+        name: String,
+        description: String,
+        flags: Vec<Option<bool>>,
+        user_id: Uuid,
+        object_type: String,
+        publicity: String,
+        encryption_key: Vec<u8>,
+        encryption_iv: Vec<u8>,
+        license: Uuid,
+    ) -> Self {
+        Self {
+            id: object_id,
+            name,
+            description,
+            flags,
+            updated_at: Utc::now(),
+            created_at: Utc::now(),
+            verified: false,
+            object_size: 0,
+            image_size: 0,
+            creator: user_id,
+            object_type,
+            likes: 0,
+            dislikes: 0,
+            publicity,
+            encryption_key,
+            encryption_iv,
+            license,
+            delete_at: None,
+        }
+    }
 }
 
 #[derive(Queryable, Selectable, Insertable, Serialize)]

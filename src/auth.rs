@@ -7,9 +7,11 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use bb8::PooledConnection;
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use schema::tokens::dsl::{expires, token, tokens, user};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -43,28 +45,21 @@ pub async fn check_auth(
         let rate_limit_info = state.user_rate_limits.read().await;
 
         // only acquire write lock if we need to insert
-        if let Some(info) = rate_limit_info.get(&user_id) {
-            if info.next_reset < Instant::now() {
-                drop(rate_limit_info);
-                state
-                    .user_rate_limits
-                    .write()
-                    .await
-                    .insert(user_id, RateLimitInfo::new(RATE_LIMIT_WINDOW));
-            } else {
-                if AtomicU64::load(&info.total_requests, std::sync::atomic::Ordering::Relaxed)
-                    >= RATE_LIMIT_THRESHOLD
-                {
-                    debug!("rate limit exceeded for user {}", user_id);
-                    return Err(ApiError::WithCode(StatusCode::TOO_MANY_REQUESTS));
-                }
-
-                AtomicU64::fetch_add(
-                    &info.total_requests,
-                    1,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+        if let Some(info) = rate_limit_info.get(&user_id)
+            && info.next_reset > Instant::now()
+        {
+            if AtomicU64::load(&info.total_requests, std::sync::atomic::Ordering::Relaxed)
+                >= RATE_LIMIT_THRESHOLD
+            {
+                debug!("rate limit exceeded for user {}", user_id);
+                return Err(ApiError::WithCode(StatusCode::TOO_MANY_REQUESTS));
             }
+
+            AtomicU64::fetch_add(
+                &info.total_requests,
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         } else {
             drop(rate_limit_info);
             state
@@ -82,13 +77,7 @@ pub async fn check_auth(
         );
         return Ok(next.run(req).await);
     }
-    if let Ok(Some(instance_id)) = instances::table
-        .select(instances::id)
-        .filter(instances::server_token.eq(&header_token))
-        .first::<Uuid>(&mut conn)
-        .await
-        .optional()
-    {
+    if let Ok(Some(instance_id)) = check_instance_token(&mut conn, &header_token).await {
         req.extensions_mut().insert(instance_id);
         trace!(
             "authenticated instance {:?} for access to {:?}",
@@ -113,13 +102,7 @@ pub async fn check_instance_auth(
         .get("token")
         .and_then(|x| hex::decode(x).ok())
         .unwrap_or_default();
-    if let Ok(Some(instance_id)) = instances::table
-        .select(instances::id)
-        .filter(instances::server_token.eq(header_token))
-        .first::<Uuid>(&mut conn)
-        .await
-        .optional()
-    {
+    if let Ok(Some(instance_id)) = check_instance_token(&mut conn, &header_token).await {
         req.extensions_mut().insert(instance_id);
         trace!(
             "authenticated instance {:?} for access to {:?}",
@@ -133,4 +116,16 @@ pub async fn check_instance_auth(
         req.uri()
     );
     Err(ApiError::WithCode(StatusCode::UNAUTHORIZED))
+}
+
+pub async fn check_instance_token(
+    conn: &mut PooledConnection<'_, AsyncDieselConnectionManager<AsyncPgConnection>>,
+    header_token: &[u8],
+) -> Result<Option<Uuid>, diesel::result::Error> {
+    instances::table
+        .select(instances::id)
+        .filter(instances::server_token.eq(header_token))
+        .first::<Uuid>(conn)
+        .await
+        .optional()
 }

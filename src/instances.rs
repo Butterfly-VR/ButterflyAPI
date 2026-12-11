@@ -1,9 +1,13 @@
 use crate::ApiError;
 use crate::AppState;
+use crate::ErrorCode;
+use crate::ErrorInfo;
 use crate::auth;
 use crate::gameserver_handler::allocate_gameserver;
 use crate::models::Instance;
 use crate::models::InstancePublicity;
+use crate::models::PermissionsLevel;
+use crate::models::User;
 use crate::schema::instances;
 use crate::schema::objects;
 use crate::schema::users;
@@ -158,6 +162,7 @@ pub async fn search_instances(
     Extension(user): Extension<Uuid>,
     Json(search): Json<InstanceSearch>,
 ) -> Result<Json<InstanceSearchResult>, ApiError> {
+    const MAX_REQUESTS: i64 = 100;
     let mut conn = state.pool.get().await?;
 
     conn.transaction(async |conn| {
@@ -175,7 +180,7 @@ pub async fn search_instances(
                             .eq(user)
                             .and(users::instance.eq(instances::id.nullable()))),
                 )
-                .limit(100)
+                .limit(MAX_REQUESTS)
                 .into_boxed::<diesel::pg::Pg>();
 
             if let Some(is_gameserver) = search.is_gameserver {
@@ -185,7 +190,7 @@ pub async fn search_instances(
             if let Some(is_full) = search.is_full {
                 if is_full {
                     query = query.having(
-                        // im probably holding it wrong but i cant find any other way to cast smallint to bigint
+                        // yes this is the only way to cast SmallInt to BigInt as of diesel 2.4.0
                         count(users::id).eq(sql::<BigInt>("CAST(")
                             .bind(instances::max_players)
                             .sql(" AS BIGINT)")),
@@ -208,13 +213,16 @@ pub async fn search_instances(
             }
 
             query
-                .load(conn)
+                .load::<(Instance, i64)>(conn)
                 .await
                 .map_err(ApiError::from)
                 .map(|x| {
                     x.into_iter()
-                        .map(|(instance, current_players): (Instance, i64)| {
-                            InstanceInfo::new(instance, current_players as i16)
+                        .map(|(instance, current_players)| {
+                            InstanceInfo::new(
+                                instance,
+                                i16::try_from(current_players).unwrap_or(i16::MAX),
+                            )
                         })
                         .collect::<Vec<InstanceInfo>>()
                         .into()
@@ -238,7 +246,9 @@ pub async fn get_instance(
         .first::<(Instance, i64)>(&mut conn)
         .await
         .map_err(ApiError::from)
-        .map(|(instance, current_players)| InstanceInfo::new(instance, current_players as i16))
+        .map(|(instance, current_players)| {
+            InstanceInfo::new(instance, i16::try_from(current_players).unwrap_or(i16::MAX))
+        })
         .map(Json)
 }
 
@@ -256,14 +266,22 @@ pub async fn join_instance(
 ) -> Result<Json<InstanceJoinInfo>, ApiError> {
     let mut conn = state.pool.get().await?;
 
-    conn.transaction(async |mut conn| {
-        let Some(instance) = instances::table
-            .select(Instance::as_select())
+    conn.transaction(async |conn| {
+        let user: User = users::table
+            .select(User::as_select())
+            .find(user_id)
+            .first::<User>(conn)
+            .await?;
+
+        let Some((instance, player_count)) = instances::table
+            .left_join(users::table)
+            .group_by(instances::id)
+            .select((Instance::as_select(), count(users::id.nullable())))
             .filter(instances::id.eq(id))
-            // todo: check other publicity types once friends / invites are implemented
+            // todo: check publicity type once friends / invites are implemented
             // would also need to track instance creator
             //.filter(instances::publicity.eq(InstancePublicity::Public.as_ref()))
-            .first(&mut conn)
+            .first::<(Instance, i64)>(conn)
             .await
             .optional()?
         else {
@@ -271,6 +289,20 @@ pub async fn join_instance(
                 StatusCode::NOT_FOUND,
             )));
         };
+
+        if player_count >= instance.max_players.into()
+            && user.permissions_level == PermissionsLevel::Default.as_ref()
+        {
+            return Ok::<Result<InstanceJoinInfo, ApiError>, ApiError>(Err(
+                ApiError::WithResponse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ErrorInfo {
+                        error_code: ErrorCode::InsufficientSpace,
+                        error_message: None,
+                    }),
+                ),
+            ));
+        }
 
         let mut identifier = [0u8; 8];
         SysRng.try_fill_bytes(&mut identifier)?;
@@ -280,12 +312,12 @@ pub async fn join_instance(
                 users::instance.eq(instance.id),
                 users::identifier.eq(identifier),
             ))
-            .execute(&mut conn)
+            .execute(conn)
             .await?;
 
         Ok(Ok(InstanceJoinInfo {
             ip: instance.ip.to_string(),
-            port: instance.port as u16,
+            port: u16::try_from(instance.port).unwrap(),
             identifier: identifier.to_vec(),
         }))
     })
